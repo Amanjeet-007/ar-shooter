@@ -1,19 +1,22 @@
 /* =========================================================
-   Online 1v1 over PeerJS (WebRTC), same approach as the snake game
-   - The host opens a room with a 5-letter code; the guest joins by
-     code or ?room= invite link. The PeerJS cloud server is used only
-     to introduce the two phones; after that data goes phone to phone
-     (stays on the local network when both are on the same WiFi/hotspot).
-   - The host is the referee: every hit (its own and the guest's) goes
-     through applyHit(), which owns health, kills, respawns and the winner.
-     Both phones receive the same state snapshots and events, so game.js
-     never needs to know whether it is host or guest.
-   - Times are sent as "ms remaining", so the phones' clocks don't matter.
+   Online play over PeerJS (WebRTC), 2–6 players, free-for-all
+   - The host opens a room with a 5-letter code; others join by
+     code or ?room= invite link. The PeerJS cloud server only
+     introduces the phones; after that data goes phone to phone
+     (stays on the local network on the same WiFi/hotspot).
+   - Each player has a "look" (shirt/pants colour) so the others'
+     cameras can tell who is who. The shooter's phone decides who
+     was hit and sends { to, part }.
+   - The host is the referee: every hit goes through applyHit(),
+     which owns health, kills, respawns and the winner. All phones
+     get the same state snapshots and events.
+   - Times are sent as "ms remaining", so phone clocks don't matter.
    ========================================================= */
 const PEER_SRC = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIX = "strikezone-v1-";
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";   // no 0/O, 1/I/L
 export const CODE_LEN = 5;
+export const MAX_PLAYERS = 6;
 
 export const DMG = { head: 100, body: 25, limb: 15 };
 export const MAX_HP = 100;
@@ -24,6 +27,16 @@ const MIN_HIT_GAP = 150;         // host ignores hits faster than this (cheat / 
 
 export const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LEN);
 const cleanName = (s, i) => String(s || "").trim().slice(0, 16) || `Player ${i + 1}`;
+
+// A look arrives from another phone: keep only well-formed numbers
+function cleanLook(l) {
+    const part = (p) => {
+        if (!p || !Array.isArray(p.lab) || p.lab.length !== 3 || !p.lab.every(Number.isFinite)) return null;
+        const hex = /^#[0-9a-f]{6}$/i.test(p.hex) ? p.hex : "#888888";
+        return { lab: p.lab.map((v) => Math.round(v * 10) / 10), hex, scanned: !!p.scanned };
+    };
+    return { shirt: part(l && l.shirt), pants: part(l && l.pants) };
+}
 
 let peerLoading = null;
 function loadPeer() {
@@ -51,29 +64,33 @@ function errText(err) {
 }
 
 /*  handlers: onRoom(room), onError(text), onStart(info), onState(snap),
-              onEvent(ev), onLeft(text, backToRoom)                      */
+              onEvent(ev), onLeft(text, backToRoom)                        */
 export function makeNet(h) {
     let peer = null;
-    let conn = null;            // host: the guest's connection · guest: connection to the host
     let role = null;            // "host" | "guest" | null
     let code = "";
-    let names = [];
     let joinTimer = 0;
     let tickTimer = 0;
-    let M = null;               // host only: the match
+    // Host
+    let roster = [];            // [{ name, look, conn }] — index 0 = host (conn null)
+    let M = null;               // the match; M.p[i] lines up with M.players[i]
+    // Guest
+    let hostConn = null;
+    let lastRoom = null;
 
-    const send = (m) => { if (conn && conn.open) try { conn.send(m); } catch { /* ignore */ } };
-    const room = () => ({ code, role, you: role === "host" ? 0 : 1, names: names.slice() });
+    const send = (c, m) => { if (c && c.open) try { c.send(m); } catch { /* ignore */ } };
+    const publicList = () => roster.map((r) => ({ name: r.name, look: r.look }));
 
     function cleanup() {
         clearTimeout(joinTimer);
         clearInterval(tickTimer);
         const p = peer;
         peer = null;
-        conn = null;
         role = null;
-        names = [];
+        roster = [];
         M = null;
+        hostConn = null;
+        lastRoom = null;
         if (p) try { p.destroy(); } catch { /* ignore */ }
     }
 
@@ -83,21 +100,21 @@ export function makeNet(h) {
     }
 
     /* ---------------- Host ---------------- */
-    async function host(name) {
+    async function host(name, look) {
         cleanup();
         try { await loadPeer(); } catch { return fail("Couldn't load the online library. Check your internet."); }
-        openRoom(cleanName(name, 0), 0);
+        openRoom({ name: cleanName(name, 0), look: cleanLook(look), conn: null }, 0);
     }
 
-    function openRoom(name, attempt) {
+    function openRoom(me, attempt) {
         code = Array.from({ length: CODE_LEN }, () => CODE_CHARS[(Math.random() * CODE_CHARS.length) | 0]).join("");
         const p = new window.Peer(PREFIX + code, { debug: 0 });
         peer = p;
         p.on("open", () => {
             if (peer !== p) return;
             role = "host";
-            names = [name];
-            h.onRoom(room());
+            roster = [me];
+            sendRoom();
         });
         p.on("connection", (c) => { if (peer === p) onGuest(c); });
         p.on("error", (err) => {
@@ -105,10 +122,10 @@ export function makeNet(h) {
             if (err.type === "unavailable-id" && attempt < 4) {
                 peer = null;
                 p.destroy();
-                return openRoom(name, attempt + 1);          // code taken, try another
+                return openRoom(me, attempt + 1);           // code taken, try another
             }
             if (err.type === "peer-unavailable") return;
-            if (role === "host" && M) return;                 // match running: signaling trouble doesn't matter
+            if (role === "host") return;                     // room is open: signaling trouble doesn't matter
             fail(errText(err));
         });
         p.on("disconnected", () => {
@@ -116,49 +133,93 @@ export function makeNet(h) {
         });
     }
 
+    // Everyone gets the list and their own index in it
+    function sendRoom() {
+        const players = publicList();
+        roster.forEach((r, i) => send(r.conn, { t: "room", code, players, you: i }));
+        h.onRoom({ code, role, you: 0, players });
+    }
+
+    function deny(c, why) {
+        send(c, { t: "deny", why });
+        setTimeout(() => { try { c.close(); } catch { /* ignore */ } }, 400);
+    }
+
     function onGuest(c) {
         c.on("data", (m) => {
             if (!m || typeof m !== "object") return;
+            const i = roster.findIndex((r) => r.conn === c);
             if (m.t === "hello") {
-                if (conn && conn !== c && conn.open) {
-                    try { c.send({ t: "deny", why: "This room already has 2 players." }); } catch { /* ignore */ }
-                    setTimeout(() => { try { c.close(); } catch { /* ignore */ } }, 400);
-                    return;
-                }
-                conn = c;
-                names = [names[0], cleanName(m.name, 1)];
-                send({ t: "room", code, names });
-                h.onRoom(room());
-            } else if (m.t === "hit" && c === conn) {
-                applyHit(1, m.part);
+                if (i >= 0) return;
+                if (M && M.st !== "over") return deny(c, "A match is in progress. Join after it ends.");
+                if (roster.length >= MAX_PLAYERS) return deny(c, `The room is full (${MAX_PLAYERS} players).`);
+                roster.push({ name: cleanName(m.name, roster.length), look: cleanLook(m.look), conn: c });
+                sendRoom();
+            } else if (m.t === "look" && i > 0) {
+                roster[i].look = cleanLook(m.look);
+                sendRoom();
+            } else if (m.t === "hit" && M && c.slot != null) {
+                applyHit(c.slot, m.to | 0, m.part);
             }
         });
-        const drop = () => {
-            if (c !== conn || role !== "host") return;
-            const who = names[1] || "Your opponent";
-            conn = null;
-            names = [names[0]];
-            M = null;
-            clearInterval(tickTimer);
-            h.onLeft(`${who} left the room.`, true);
-            h.onRoom(room());
-        };
+        const drop = () => dropGuest(c);
         c.on("close", drop);
         c.on("error", drop);
     }
 
+    function dropGuest(c) {
+        if (role !== "host") return;
+        const i = roster.findIndex((r) => r.conn === c);
+        if (i < 0) return;
+        const who = roster[i].name;
+        roster.splice(i, 1);
+        if (M && c.slot != null && M.p[c.slot] && !M.p[c.slot].gone) {
+            M.p[c.slot].gone = true;
+            emit({ k: "left", who: c.slot });
+            const active = M.p.filter((p) => !p.gone).length;
+            if (M.st !== "over" && active < 2) {
+                abort(`${who} left. Not enough players to continue.`);
+                return;
+            }
+            broadcast();
+        }
+        sendRoom();
+    }
+
+    // Match can't go on: everyone back to the room
+    function abort(text) {
+        M = null;
+        clearInterval(tickTimer);
+        roster.forEach((r) => send(r.conn, { t: "abort", why: text }));
+        h.onLeft(text, true);
+        sendRoom();
+    }
+
+    function setLook(look) {
+        const l = cleanLook(look);
+        if (role === "host" && roster[0]) {
+            roster[0].look = l;
+            sendRoom();
+        } else if (role === "guest") {
+            send(hostConn, { t: "look", look: l });
+        }
+    }
+
     function startMatch(goal) {
-        if (role !== "host" || names.length < 2) return;
+        if (role !== "host" || roster.length < 2) return;
         const now = performance.now();
+        const players = publicList();
+        roster.forEach((r, i) => { if (r.conn) r.conn.slot = i; });
         M = {
             st: "count",
             goal: [3, 5, 10].includes(goal) ? goal : 5,
             winner: -1,
             countUntil: now + COUNTDOWN_MS,
-            p: names.map(() => ({ hp: MAX_HP, k: 0, d: 0, deadUntil: 0, shieldUntil: now + COUNTDOWN_MS + SHIELD_MS, lastHit: 0 })),
+            players,
+            p: players.map(() => ({ hp: MAX_HP, k: 0, d: 0, deadUntil: 0, shieldUntil: now + COUNTDOWN_MS + SHIELD_MS, lastHit: 0, gone: false })),
         };
-        send({ t: "start", names, goal: M.goal, you: 1 });
-        h.onStart({ names: names.slice(), goal: M.goal, you: 0 });
+        roster.forEach((r, i) => send(r.conn, { t: "start", players, goal: M.goal, you: i }));
+        h.onStart({ players, goal: M.goal, you: 0 });
         broadcast();
         clearInterval(tickTimer);
         tickTimer = setInterval(tick, 100);
@@ -186,13 +247,12 @@ export function makeNet(h) {
         if (changed) broadcast();
     }
 
-    function applyHit(by, part) {
-        if (!M || M.st !== "play" || !(part in DMG)) return;
+    function applyHit(by, to, part) {
+        if (!M || M.st !== "play" || !(part in DMG) || by === to) return;
         const now = performance.now();
         const shooter = M.p[by];
-        const to = 1 - by;
         const target = M.p[to];
-        if (!shooter || !target || shooter.deadUntil || target.deadUntil) return;
+        if (!shooter || !target || shooter.gone || target.gone || shooter.deadUntil || target.deadUntil) return;
         if (now - shooter.lastHit < MIN_HIT_GAP) return;
         shooter.lastHit = now;
         if (target.shieldUntil > now) { emit({ k: "shield", by, to }); return; }
@@ -208,7 +268,7 @@ export function makeNet(h) {
             if (shooter.k >= M.goal) {
                 M.st = "over";
                 M.winner = by;
-                target.deadUntil = 0;
+                M.p.forEach((p) => { p.deadUntil = 0; });
                 clearInterval(tickTimer);
             }
         }
@@ -223,24 +283,24 @@ export function makeNet(h) {
             goal: M.goal,
             winner: M.winner,
             count: M.st === "count" ? left(M.countUntil) : 0,
-            p: M.p.map((p) => ({ hp: p.hp, k: p.k, d: p.d, dead: p.deadUntil ? left(p.deadUntil) : 0, shield: left(p.shieldUntil) })),
+            p: M.p.map((p) => ({ hp: p.hp, k: p.k, d: p.d, dead: p.deadUntil ? left(p.deadUntil) : 0, shield: left(p.shieldUntil), gone: p.gone ? 1 : 0 })),
         };
     }
 
     function broadcast() {
         if (!M) return;
         const s = snapshot();
-        send({ t: "state", s });
+        roster.forEach((r) => send(r.conn, { t: "state", s }));
         h.onState(s);
     }
 
     function emit(ev) {
-        send({ t: "ev", ev });
+        roster.forEach((r) => send(r.conn, { t: "ev", ev }));
         h.onEvent(ev);
     }
 
     /* ---------------- Guest ---------------- */
-    async function join(roomCode, name) {
+    async function join(roomCode, name, look) {
         cleanup();
         code = cleanCode(roomCode);
         try { await loadPeer(); } catch { return fail("Couldn't load the online library. Check your internet."); }
@@ -249,11 +309,11 @@ export function makeNet(h) {
         p.on("open", () => {
             if (peer !== p) return;
             const c = p.connect(PREFIX + code, { reliable: true, serialization: "json" });
-            conn = c;
-            c.on("open", () => send({ t: "hello", name: cleanName(name, 1) }));
-            c.on("data", (m) => { if (conn === c) onHostMsg(m); });
+            hostConn = c;
+            c.on("open", () => send(c, { t: "hello", name: cleanName(name, 1), look: cleanLook(look) }));
+            c.on("data", (m) => { if (hostConn === c) onHostMsg(m); });
             const lost = () => {
-                if (conn !== c) return;
+                if (hostConn !== c) return;
                 const text = role === "guest" ? "Lost connection to the host (or the host closed the room)." : "Couldn't connect to the room.";
                 cleanup();
                 h.onLeft(text, false);
@@ -267,38 +327,46 @@ export function makeNet(h) {
             fail(errText(err));
         });
         joinTimer = setTimeout(() => {
-            if (peer === p && !role) fail("Couldn't connect to the room. Check the code and make sure both phones are online.");
+            if (peer === p && !role) fail("Couldn't connect to the room. Check the code and make sure all phones are online.");
         }, 15000);
     }
+
+    const cleanPlayers = (list) => (Array.isArray(list) ? list.slice(0, MAX_PLAYERS) : []).map((p, i) => ({
+        name: cleanName(p && p.name, i),
+        look: cleanLook(p && p.look),
+    }));
 
     function onHostMsg(m) {
         if (!m || typeof m !== "object") return;
         if (m.t === "room") {
             clearTimeout(joinTimer);
             role = "guest";
-            names = Array.isArray(m.names) ? m.names.slice(0, 2).map((n, i) => cleanName(n, i)) : names;
-            h.onRoom(room());
+            lastRoom = { code: cleanCode(m.code) || code, role, you: m.you | 0, players: cleanPlayers(m.players) };
+            h.onRoom(lastRoom);
         } else if (m.t === "deny") {
             fail(String(m.why || "The host declined."));
         } else if (m.t === "start") {
-            names = Array.isArray(m.names) ? m.names.slice(0, 2).map((n, i) => cleanName(n, i)) : names;
-            h.onStart({ names: names.slice(), goal: m.goal | 0 || 5, you: 1 });
+            h.onStart({ players: cleanPlayers(m.players), goal: m.goal | 0 || 5, you: m.you | 0 });
         } else if (m.t === "state" && m.s) {
             h.onState(m.s);
         } else if (m.t === "ev" && m.ev) {
             h.onEvent(m.ev);
+        } else if (m.t === "abort") {
+            h.onLeft(String(m.why || "The match was stopped."), true);
+            if (lastRoom) h.onRoom(lastRoom);
         }
     }
 
     /* ---------------- Both ---------------- */
-    function sendHit(part) {
-        if (role === "host") applyHit(0, part);
-        else if (role === "guest") send({ t: "hit", part });
+    function sendHit(to, part) {
+        if (role === "host") applyHit(0, to, part);
+        else if (role === "guest") send(hostConn, { t: "hit", to, part });
     }
 
     return {
         host,
         join,
+        setLook,
         startMatch,
         rematch: (goal) => startMatch(goal ?? M?.goal),
         sendHit,

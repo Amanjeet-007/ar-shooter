@@ -1,15 +1,17 @@
 /* =========================================================
-   Strike Zone AR, v0.2 (training + online 1v1)
+   Strike Zone AR, v0.3 (training + online, 2–6 players)
    - Back camera fills the screen; a pose model finds people.
    - The crosshair is the screen centre (= the frame centre, since
      the video is "object-fit: cover" and centred).
    - Fire -> hit.js decides head / body / limb.
      Training: damage is applied here to "TARGET n" dummies.
-     Online:   the hit goes to the host (net.js), which owns health,
-               kills and respawns; both phones draw its state.
+     Online:   color.js tells who the person is from their clothes;
+               the hit goes to the host (net.js), which owns health,
+               kills and respawns; every phone draws its state.
    ========================================================= */
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-import { makeNet, cleanCode, CODE_LEN, DMG, MAX_HP } from "./net.js?v=2";
+import { makeNet, cleanCode, CODE_LEN, DMG, MAX_HP } from "./net.js?v=3";
+import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=3";
 
 const Hit = window.Hit;
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
@@ -20,6 +22,9 @@ const TRAIN_RESPAWN_MS = 4000;
 const LOST_MS = 1500;        // forget a person not seen for this long
 const FRESH_MS = 450;        // poses older than this don't count for a shot
 const MAX_PHOTOS = 20;
+const ID_MATCH = 34;         // colour distance below which a person can be a player
+const ID_MARGIN = 6;         // best match must beat the second best by this much
+const ID_SIMILAR = 28;       // lobby warning: two players' shirts closer than this
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24],
     [23, 25], [25, 27], [24, 26], [26, 28], [0, 7], [0, 8]];
 
@@ -29,6 +34,8 @@ const still = $("still");
 const canvas = $("fx");
 const ctx = canvas.getContext("2d");
 const gunwrap = $("gunwrap");
+const sampler = document.createElement("canvas");
+const sctx = sampler.getContext("2d", { willReadFrequently: true });
 
 const S = {
     mode: "training",        // "training" | "online"
@@ -54,13 +61,13 @@ const S = {
     skeleton: false,
     name: "",
     wake: null,
+    look: { shirt: null, pants: null },   // my clothes: { lab, hex, id | scanned }
 };
 
 // Online match as last told by the host (times converted to this phone's clock)
-const O = { names: [], you: 0, goal: 5, st: "", winner: -1, countUntil: 0, p: [] };
+const O = { players: [], you: 0, goal: 5, st: "", winner: -1, countUntil: 0, p: [] };
 const meP = () => O.p[O.you];
-const oppP = () => O.p[1 - O.you];
-const oppName = () => O.names[1 - O.you] || "OPPONENT";
+const nameOf = (i) => (O.players[i] && O.players[i].name) || "?";
 
 const buzz = (p) => { try { navigator.vibrate?.(p); } catch { /* not supported */ } };
 
@@ -128,6 +135,7 @@ const Sound = (() => {
         dead() { tone("sawtooth", 160, 40, 0.8, 0.3); },
         beep(hi) { tone("sine", hi ? 1320 : 660, 0, hi ? 0.35 : 0.15, 0.3); },
         shield() { tone("triangle", 2400, 1800, 0.12, 0.2); },
+        unknown() { tone("square", 300, 0, 0.08, 0.12); },
     };
 })();
 
@@ -188,9 +196,9 @@ async function startImageURL(url, remote) {
 
 // Testing helper: ?src=<image or video URL> plays a remote file instead of the camera
 const testSrc = new URLSearchParams(location.search).get("src");
+const testIsImage = !!testSrc && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(testSrc);
 function startTestSource() {
-    const isImage = /\.(jpe?g|png|webp|gif)(\?|$)/i.test(testSrc);
-    return isImage ? startImageURL(testSrc, true) : startVideoURL(testSrc, true);
+    return testIsImage ? startImageURL(testSrc, true) : startVideoURL(testSrc, true);
 }
 
 function cameraError(e) {
@@ -218,7 +226,7 @@ async function makeModel(delegate) {
     return PoseLandmarker.createFromOptions(files, {
         baseOptions: { modelAssetPath: MODEL, delegate },
         runningMode: "VIDEO",
-        numPoses: 4,
+        numPoses: 6,
         minPoseDetectionConfidence: 0.5,
         minPosePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
@@ -269,7 +277,7 @@ function track(now, w, h) {
             if (d < bestD && d < Math.max(c.s, t.s) * 1.6) { best = t; bestD = d; }
         }
         if (!best) {
-            best = { id: S.nextId++, hp: MAX_HP, deadUntil: 0 };
+            best = { id: S.nextId++, hp: MAX_HP, deadUntil: 0, who: -1, dist: {} };
             S.targets.push(best);
         }
         Object.assign(best, { x: c.x, y: c.y, s: c.s, seen: now, lm });
@@ -285,13 +293,61 @@ function track(now, w, h) {
 
 const label = (t) => `TARGET ${t.id}`;
 
-// Online: the person under the crosshair, else the biggest one in view, is the opponent
-function onlinePerson() {
-    const aimed = S.aim && S.links[S.aim.index];
-    if (aimed) return aimed;
-    let best = null;
-    for (const t of S.targets) if (t.visible && (!best || t.s > best.s)) best = t;
-    return best;
+/* ---------------- Who is who (online) ---------------- */
+function candidates() {
+    const out = [];
+    O.players.forEach((p, i) => {
+        if (i !== O.you && !(O.p[i] && O.p[i].gone)) out.push(i);
+    });
+    return out;
+}
+
+function identify(w, h) {
+    const cands = candidates();
+    const seen = S.targets.filter((t) => t.visible);
+    if (!seen.length) return;
+
+    // Only one other player: anyone in view is them, no colours needed
+    if (cands.length <= 1) {
+        for (const t of seen) t.who = cands.length ? cands[0] : -1;
+        return;
+    }
+
+    // Small copy of the frame to read clothing pixels from
+    const sw = 160;
+    const sh = Math.max(1, Math.round((sw * h) / w));
+    if (sampler.width !== sw || sampler.height !== sh) { sampler.width = sw; sampler.height = sh; }
+    let img;
+    try {
+        sctx.drawImage(S.src, 0, 0, sw, sh);
+        img = sctx.getImageData(0, 0, sw, sh);
+    } catch { return; }
+
+    const options = [];
+    for (const t of seen) {
+        const body = sampleBody(t.lm, img);
+        t.colors = body;
+        if (body.shirt) {
+            for (const c of cands) {
+                const d = lookDistance(body, O.players[c].look);
+                if (!Number.isFinite(d)) continue;
+                t.dist[c] = t.dist[c] == null ? d : t.dist[c] * 0.65 + d * 0.35;   // smooth over frames
+            }
+        }
+        const ranked = cands.filter((c) => t.dist[c] != null).map((c) => ({ c, d: t.dist[c] })).sort((a, b) => a.d - b.d);
+        t.who = -1;
+        if (ranked.length && ranked[0].d < ID_MATCH && (ranked.length < 2 || ranked[1].d - ranked[0].d >= ID_MARGIN)) {
+            options.push({ t, c: ranked[0].c, d: ranked[0].d });
+        }
+    }
+    // Two people can't be the same player: closest match wins
+    options.sort((a, b) => a.d - b.d);
+    const taken = new Set();
+    for (const o of options) {
+        if (taken.has(o.c) || o.t.who >= 0) continue;
+        o.t.who = o.c;
+        taken.add(o.c);
+    }
 }
 
 /* ---------------- Main loop ---------------- */
@@ -311,6 +367,7 @@ function frame() {
                 S.poses = r.landmarks || [];
                 S.posesAt = now;
                 track(now, w, h);
+                if (S.mode === "online") identify(w, h);
             } catch (e) {
                 modelFailed(e);
             }
@@ -319,8 +376,14 @@ function frame() {
 
     S.aim = w && now - S.posesAt < FRESH_MS ? Hit.pick(S.poses, w / 2, h / 2, w, h) : null;
     const t = S.aim && S.links[S.aim.index];
-    const alive = S.mode === "online" ? oppP() && !oppP().deadUntil : t && !t.deadUntil;
-    $("crosshair").classList.toggle("on", !!t && !!alive);
+    let red = false;
+    if (t) {
+        if (S.mode === "online") {
+            const p = t.who >= 0 ? O.p[t.who] : null;
+            red = !!p && !p.deadUntil && !p.gone;
+        } else red = !t.deadUntil;
+    }
+    $("crosshair").classList.toggle("on", red);
     if (S.mode === "online") onlineFrame(now);
     draw(now, w, h);
 }
@@ -351,12 +414,16 @@ function fire() {
     const aim = S.aim && now - S.posesAt < FRESH_MS ? S.aim : null;
     const target = aim ? S.links[aim.index] : null;
     if (target) {
-        if (S.mode === "online") onlineShot(aim.part, now);
+        if (S.mode === "online") onlineShot(target, aim.part, now);
         else if (!target.deadUntil) trainingHit(target, aim.part, now);
     }
 
     hud();
     if (S.ammo === 0) setTimeout(reload, 300);
+}
+
+function floatText(text, now, head = false) {
+    S.floats.push({ text, head, born: now, x: innerWidth / 2 + (Math.random() * 50 - 25), y: innerHeight / 2 - 28 });
 }
 
 // Hit marker, sound, vibration and the floating number
@@ -368,13 +435,7 @@ function hitFx(part, dmg, killed, now) {
     replay(marker, "show");
     if (head) Sound.head(); else Sound.hit();
     buzz(head ? [20, 40, 60] : 40);
-    S.floats.push({
-        text: head ? `${dmg} HEADSHOT` : String(dmg),
-        head,
-        born: now,
-        x: innerWidth / 2 + (Math.random() * 50 - 25),
-        y: innerHeight / 2 - 28,
-    });
+    floatText(head ? `${dmg} HEADSHOT` : String(dmg), now, head);
 }
 
 function trainingHit(t, part, now) {
@@ -398,18 +459,24 @@ function trainingHit(t, part, now) {
 }
 
 // Online: show the hit straight away, the host confirms damage and kills
-function onlineShot(part, now) {
-    const opp = oppP();
-    if (!opp || opp.deadUntil) return;
-    if (opp.shieldUntil > now) {
+function onlineShot(t, part, now) {
+    if (t.who < 0) {
+        // Not recognised: could be a bystander, so the shot doesn't count
+        Sound.unknown();
+        floatText("NOT RECOGNISED", now);
+        return;
+    }
+    const p = O.p[t.who];
+    if (!p || p.gone || p.deadUntil) return;
+    if (p.shieldUntil > now) {
         Sound.shield();
-        S.floats.push({ text: "SHIELD", head: false, born: now, x: innerWidth / 2, y: innerHeight / 2 - 28 });
+        floatText("SHIELD", now);
         return;
     }
     S.stats.hits++;
     if (part === "head") S.stats.heads++;
     hitFx(part, DMG[part], false, now);
-    net.sendHit(part);
+    net.sendHit(t.who, part);
 }
 
 function reload() {
@@ -441,10 +508,11 @@ function applyState(s) {
     O.goal = s.goal || O.goal;
     O.winner = s.winner;
     O.countUntil = s.st === "count" ? now + (s.count || 0) : 0;
-    O.p = (s.p || []).slice(0, 2).map((p) => ({
+    O.p = (s.p || []).slice(0, 6).map((p) => ({
         hp: p.hp,
         k: p.k,
         d: p.d,
+        gone: !!p.gone,
         deadUntil: p.dead ? now + p.dead : 0,
         shieldUntil: p.shield ? now + p.shield : 0,
     }));
@@ -456,16 +524,17 @@ function applyState(s) {
 function onEvent(ev) {
     if (!S.running) return;
     const now = performance.now();
-    const by = O.names[ev.by] || "?";
-    const to = O.names[ev.to] || "?";
+    const by = nameOf(ev.by);
+    const to = nameOf(ev.to);
     if (ev.k === "hit" && ev.to === O.you) {
         replay($("hurt"), "on");
         Sound.hurt();
         buzz(ev.part === "head" ? [120, 40, 120] : 90);
     } else if (ev.k === "kill") {
         const head = ev.part === "head";
-        feed(`${by} ➜ ${to}${head ? " · HEADSHOT" : ""}`, ev.by === O.you ? "" : "bad");
-        if (ev.by === O.you) {
+        const mine = ev.by === O.you;
+        feed(`${by} ➜ ${to}${head ? " · HEADSHOT" : ""}`, mine ? "" : "bad");
+        if (mine) {
             S.stats.kills++;
             const marker = $("hitmarker");
             marker.classList.remove("head");
@@ -482,12 +551,14 @@ function onEvent(ev) {
         feed("RESPAWNED · SHIELD 1.5s", "info");
         S.ammo = WEAPON.mag;
         hud();
+    } else if (ev.k === "left") {
+        feed(`${nameOf(ev.who)} LEFT`, "info");
     } else if (ev.k === "go") {
         showCountdown("FIGHT!", true);
         Sound.beep(true);
         setTimeout(() => showCountdown(""), 900);
     } else if (ev.k === "shield" && ev.by === O.you) {
-        S.floats.push({ text: "SHIELD", head: false, born: now, x: innerWidth / 2, y: innerHeight / 2 - 28 });
+        floatText("SHIELD", now);
     }
 }
 
@@ -516,15 +587,43 @@ function showCountdown(text, go = false) {
     el.classList.toggle("go", go);
 }
 
+// Players sorted by kills (then fewer deaths)
+function ranking() {
+    return O.players
+        .map((pl, i) => ({ i, name: pl.name, look: pl.look, ...(O.p[i] || { k: 0, d: 0 }) }))
+        .sort((a, b) => a.gone - b.gone || b.k - a.k || a.d - b.d);
+}
+
+function lookDots(look) {
+    const s = document.createElement("span");
+    s.className = "look";
+    for (const part of [look && look.shirt, look && look.pants]) {
+        const i = document.createElement("i");
+        if (part) i.style.background = part.hex; else i.className = "none";
+        s.append(i);
+    }
+    return s;
+}
+
 function showResult() {
     const won = O.winner === O.you;
     const r = $("result");
     r.classList.toggle("win", won);
     r.classList.toggle("lose", !won);
-    $("resTitle").textContent = won ? "VICTORY" : "DEFEAT";
-    const me = meP() || { k: 0 };
-    const opp = oppP() || { k: 0 };
-    $("resScore").textContent = `${O.names[O.you]} ${me.k} – ${opp.k} ${oppName()}`;
+    $("resTitle").textContent = won ? "VICTORY" : `${nameOf(O.winner).toUpperCase()} WINS`;
+    $("resScore").textContent = `First to ${O.goal} kills`;
+    const list = $("resBoard");
+    list.innerHTML = "";
+    ranking().forEach((p, n) => {
+        const li = document.createElement("li");
+        if (p.i === O.you) li.className = "me";
+        const name = document.createElement("span");
+        name.textContent = `${n + 1}. ${p.name}${p.gone ? " (left)" : ""}`;
+        const score = document.createElement("b");
+        score.textContent = `${p.k} / ${p.d}`;
+        li.append(lookDots(p.look), name, score);
+        list.append(li);
+    });
     const isHost = net.role === "host";
     $("againBtn").hidden = !isHost;
     $("resWait").hidden = isHost;
@@ -551,18 +650,21 @@ function draw(now, w, h) {
     ctx.clearRect(0, 0, innerWidth, innerHeight);
     if (!w || !h) return;
     const v = viewOf(w, h);
-    const opponent = S.mode === "online" ? onlinePerson() : null;
 
     for (const t of S.targets) {
         if (!t.visible) continue;
         if (S.skeleton) drawSkeleton(t.lm, v, w, h);
-        if (S.mode === "online" && t !== opponent) continue;
         const tag = Hit.tagPoint(t.lm, w, h);
         if (!tag) continue;
         const p = toScreen(v, tag.x, tag.y);
         if (S.mode === "online") {
-            const o = oppP();
-            if (o) drawTag(p.x, p.y, oppName().toUpperCase(), o.hp, o.deadUntil, o.shieldUntil > now, now);
+            const pl = t.who >= 0 ? O.p[t.who] : null;
+            if (pl) {
+                const look = O.players[t.who].look;
+                drawTag(p.x, p.y, nameOf(t.who).toUpperCase(), pl.hp, pl.deadUntil, pl.shieldUntil > now, now, look && look.shirt && look.shirt.hex);
+            } else {
+                drawUnknown(p.x, p.y);
+            }
         } else {
             drawTag(p.x, p.y, label(t), t.hp, t.deadUntil, false, now);
         }
@@ -584,10 +686,11 @@ function draw(now, w, h) {
     ctx.globalAlpha = 1;
 }
 
-function drawTag(x, y, name, hp, deadUntil, shield, now) {
+const clampTag = (x, y, W) => [Math.max(W / 2 + 6, Math.min(innerWidth - W / 2 - 6, x)), Math.max(70, Math.min(innerHeight - 60, y))];
+
+function drawTag(x, y, name, hp, deadUntil, shield, now, swatch) {
     const W = 112;
-    x = Math.max(W / 2 + 6, Math.min(innerWidth - W / 2 - 6, x));
-    y = Math.max(70, Math.min(innerHeight - 60, y));
+    [x, y] = clampTag(x, y, W);
     const dead = deadUntil > now;
 
     ctx.textAlign = "center";
@@ -605,6 +708,24 @@ function drawTag(x, y, name, hp, deadUntil, shield, now) {
     const f = hp / MAX_HP;
     ctx.fillStyle = f > 0.5 ? "#4ade80" : f > 0.25 ? "#ffd23f" : "#ff3b3b";
     ctx.fillRect(x - W / 2 + 1, y - 1, (W - 2) * f, 6);
+    if (swatch) {
+        ctx.fillStyle = swatch;
+        ctx.strokeStyle = "rgba(255,255,255,0.8)";
+        ctx.lineWidth = 1.5;
+        ctx.fillRect(x - W / 2 - 12, y - 3, 9, 10);
+        ctx.strokeRect(x - W / 2 - 12, y - 3, 9, 10);
+    }
+}
+
+function drawUnknown(x, y) {
+    [x, y] = clampTag(x, y, 40);
+    ctx.textAlign = "center";
+    ctx.font = "900 16px system-ui, sans-serif";
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(0,0,0,0.75)";
+    ctx.fillStyle = "rgba(220,220,220,0.85)";
+    ctx.strokeText("?", x, y - 4);
+    ctx.fillText("?", x, y - 4);
 }
 
 function drawSkeleton(lm, v, w, h) {
@@ -704,15 +825,28 @@ function hud() {
 
     if (S.mode === "online") {
         const me = meP() || { hp: MAX_HP, k: 0 };
-        const opp = oppP() || { k: 0 };
-        $("sbMe").textContent = (O.names[O.you] || "YOU").toUpperCase();
-        $("sbOpp").textContent = oppName().toUpperCase();
-        $("sbScore").textContent = `${me.k} – ${opp.k}`;
-        $("scorebar").title = `First to ${O.goal}`;
+        const rank = ranking();
+        $("sbMe").textContent = `YOU ${me.k}`;
+        $("sbScore").textContent = `#${rank.findIndex((p) => p.i === O.you) + 1}`;
+        $("sbOpp").textContent = `FIRST TO ${O.goal}`;
         const f = me.hp / MAX_HP;
         $("hpFill").style.width = `${f * 100}%`;
         $("hpFill").style.background = f > 0.5 ? "#4ade80" : f > 0.25 ? "#ffd23f" : "#ff3b3b";
         $("hpText").textContent = me.hp;
+
+        const board = $("board");
+        board.innerHTML = "";
+        const now = performance.now();
+        for (const p of rank) {
+            const li = document.createElement("li");
+            li.className = [p.i === O.you ? "me" : "", p.gone ? "gone" : p.deadUntil > now ? "dead" : ""].join(" ").trim();
+            const name = document.createElement("span");
+            name.textContent = `${p.deadUntil > now ? "☠ " : ""}${p.name}`;
+            const k = document.createElement("b");
+            k.textContent = p.k;
+            li.append(lookDots(p.look), name, k);
+            board.append(li);
+        }
         return;
     }
     const st = S.stats;
@@ -736,7 +870,7 @@ function feed(text, kind = "") {
 
 /* ---------------- Screens ---------------- */
 function showPanel(id) {
-    for (const p of ["menu", "room"]) $(p).hidden = p !== id;
+    for (const p of ["menu", "room", "scan"]) $(p).hidden = p !== id;
 }
 function menuMsg(text) { $("menuMsg").textContent = text; }
 function roomMsg(text) { $("roomMsg").textContent = text; }
@@ -763,6 +897,7 @@ async function enterStage(mode) {
     document.body.classList.toggle("online", online);
     $("scorebar").hidden = !online;
     $("hpbox").hidden = !online;
+    $("board").hidden = !online;
     $("result").hidden = true;
     $("death").hidden = true;
     showCountdown("");
@@ -798,25 +933,158 @@ function backToMenu(text = "") {
     menuMsg(text);
 }
 
+/* ---------------- My clothes (look) ---------------- */
+function saveLook() {
+    localStorage.setItem("sz-look", JSON.stringify(S.look));
+    if (net.role) net.setLook(S.look);
+}
+
+function loadLook() {
+    try {
+        const l = JSON.parse(localStorage.getItem("sz-look") || "null");
+        if (l && typeof l === "object") S.look = { shirt: l.shirt || null, pants: l.pants || null };
+    } catch { /* ignore */ }
+}
+
+function renderSwatches() {
+    const make = (box, list, part) => {
+        box.innerHTML = "";
+        const cur = S.look[part];
+        if (part === "shirt" && cur && cur.scanned) {
+            const b = document.createElement("button");
+            b.className = "scanned on";
+            b.style.setProperty("--sc", cur.hex);
+            b.textContent = "SCANNED";
+            b.title = "Your scanned shirt colour";
+            box.append(b);
+        }
+        for (const c of list) {
+            const b = document.createElement("button");
+            b.title = c.name;
+            b.dataset.id = c.id;
+            if (!c.hex) { b.className = "any"; b.textContent = "ANY"; } else b.style.background = c.hex;
+            const on = c.hex ? cur && !cur.scanned && cur.id === c.id : !cur;
+            if (on) b.classList.add("on");
+            b.addEventListener("click", () => {
+                S.look[part] = c.hex ? { ...fromHex(c.hex), id: c.id } : null;
+                saveLook();
+                renderSwatches();
+            });
+            box.append(b);
+        }
+    };
+    make($("shirtSw"), SHIRTS, "shirt");
+    make($("pantsSw"), PANTS, "pants");
+}
+
+/* ---------------- Selfie shirt scan ---------------- */
+const scanCam = $("scanCam");
+let scanStream = null;
+let scanning = false;
+
+function stopScan() {
+    scanning = false;
+    scanStream?.getTracks().forEach((t) => t.stop());
+    scanStream = null;
+    scanCam.srcObject = null;
+}
+
+async function scanShirt() {
+    if (scanning) return;
+    scanning = true;
+    $("scanMsg").textContent = "";
+    $("scanCount").textContent = "";
+    showPanel("scan");
+    try {
+        $("scanCount").textContent = "…";
+        await loadModel();
+        // Most phones can't run both cameras at once: pause the back camera
+        stopSource();
+        if (testSrc) {
+            scanCam.srcObject = null;
+            scanCam.poster = testIsImage ? testSrc : "";
+        } else {
+            scanStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: "user", width: { ideal: 640 } } });
+            scanCam.srcObject = scanStream;
+            await scanCam.play();
+        }
+        for (let n = 3; n > 0 && scanning; n--) {
+            $("scanCount").textContent = n;
+            Sound.beep(false);
+            await new Promise((r) => setTimeout(r, 900));
+        }
+        if (!scanning) return;
+        $("scanCount").textContent = "";
+
+        let frameSrc = scanCam;
+        if (testSrc && testIsImage) {
+            frameSrc = new Image();
+            frameSrc.crossOrigin = "anonymous";
+            frameSrc.src = testSrc;
+            await frameSrc.decode();
+        }
+        const w = frameSrc.videoWidth || frameSrc.naturalWidth;
+        const h = frameSrc.videoHeight || frameSrc.naturalHeight;
+        const r = S.model.detectForVideo(frameSrc, performance.now());
+        const lm = (r.landmarks || [])[0];
+        const cw = 160, ch = Math.round((160 * h) / w);
+        const c = document.createElement("canvas");
+        c.width = cw;
+        c.height = ch;
+        const g = c.getContext("2d", { willReadFrequently: true });
+        g.drawImage(frameSrc, 0, 0, cw, ch);
+        const body = lm ? sampleBody(lm, g.getImageData(0, 0, cw, ch)) : null;
+        if (!body || !body.shirt) {
+            Sound.unknown();
+            $("scanMsg").textContent = "Couldn't see your shoulders and chest. Hold the phone further away and try again.";
+            $("scanCount").textContent = "↻";
+            scanning = false;
+            return;
+        }
+        S.look.shirt = { lab: body.shirt.lab, hex: body.shirt.hex, scanned: true };
+        saveLook();
+        renderSwatches();
+        Sound.beep(true);
+        stopScan();
+        showPanel("room");
+        roomMsg("Shirt colour scanned ✓");
+    } catch (e) {
+        console.error(e);
+        $("scanMsg").textContent = e.name === "NotAllowedError" ? "Front camera permission was blocked." : `Scan failed (${e.name || e.message}).`;
+        scanning = false;
+    } finally {
+        if (!scanning) {
+            scanStream?.getTracks().forEach((t) => t.stop());
+            scanStream = null;
+        }
+        // Back camera on again for the match
+        const err = await prepareSource();
+        if (err) roomMsg(err);
+    }
+}
+
 /* ---------------- Online room ---------------- */
+let lastRoom = null;
+
 const net = makeNet({
     onRoom(r) {
-        O.names = r.names;
-        O.you = r.you;
+        // O.players stays as it was at match start: slots must not shift if someone leaves
+        lastRoom = r;
         setMenuBusy(false);
         menuMsg("");
-        if (S.running) return;          // match screen stays; roster shows again after leaving it
         renderRoom(r);
-        showPanel("room");
+        if (!S.running && $("scan").hidden) showPanel("room");
     },
-    onError(text) { backToMenu(text); },
+    onError(text) { stopScan(); backToMenu(text); },
     onStart(info) {
-        O.names = info.names;
+        O.players = info.players;
         O.you = info.you;
         O.goal = info.goal;
         O.p = [];
+        stopScan();
         showPanel(null);
         roomMsg("");
+        prepareSource().then((err) => { if (err) status(err); });
         enterStage("online");
     },
     onState: applyState,
@@ -827,6 +1095,7 @@ const net = makeNet({
             showPanel("room");
             roomMsg(text);
         } else {
+            stopScan();
             backToMenu(text);
         }
     },
@@ -838,27 +1107,47 @@ function renderRoom(r) {
     $("roomCode").textContent = r.code;
     const list = $("roster");
     list.innerHTML = "";
-    for (let i = 0; i < 2; i++) {
+    r.players.forEach((p, i) => {
         const li = document.createElement("li");
-        const name = r.names[i];
-        if (name) {
-            const span = document.createElement("span");
-            span.textContent = name;
-            const tag = document.createElement("small");
-            tag.textContent = [i === 0 ? "HOST" : "", i === r.you ? "YOU" : ""].filter(Boolean).join(" · ");
-            li.append(span, tag);
-        } else {
-            li.className = "empty";
-            li.textContent = "Waiting for opponent…";
-        }
+        const who = document.createElement("div");
+        who.className = "who";
+        const span = document.createElement("span");
+        span.textContent = p.name;
+        who.append(lookDots(p.look), span);
+        const tag = document.createElement("small");
+        tag.textContent = [i === 0 ? "HOST" : "", i === r.you ? "YOU" : ""].filter(Boolean).join(" · ");
+        li.append(who, tag);
+        list.append(li);
+    });
+    if (r.players.length < 2) {
+        const li = document.createElement("li");
+        li.className = "empty";
+        li.textContent = "Waiting for players… (2–6)";
         list.append(li);
     }
+
+    // Warn about looks that cameras can't tell apart
+    const warns = [];
+    if (r.players.length >= 3) {
+        const noShirt = r.players.filter((p) => !p.look || !p.look.shirt).map((p) => p.name);
+        if (noShirt.length) warns.push(`${noShirt.join(", ")}: pick your shirt colour.`);
+        for (let a = 0; a < r.players.length; a++) {
+            for (let b = a + 1; b < r.players.length; b++) {
+                const A = r.players[a].look && r.players[a].look.shirt;
+                const B = r.players[b].look && r.players[b].look.shirt;
+                if (A && B && dist(A.lab, B.lab) < ID_SIMILAR) warns.push(`${r.players[a].name} and ${r.players[b].name} look too similar.`);
+            }
+        }
+    }
+    $("lookWarn").textContent = warns.join(" ");
+    $("lookWarn").hidden = !warns.length;
+
     const isHost = r.role === "host";
-    const full = r.names.length >= 2;
+    const enough = r.players.length >= 2;
     $("hostOpts").hidden = !isHost;
     $("startMatchBtn").hidden = !isHost;
-    $("startMatchBtn").disabled = !full;
-    $("startMatchBtn").textContent = full ? "START MATCH" : "WAITING FOR OPPONENT…";
+    $("startMatchBtn").disabled = !enough;
+    $("startMatchBtn").textContent = enough ? `START MATCH (${r.players.length} PLAYERS)` : "WAITING FOR PLAYERS…";
     $("roomWait").hidden = isHost;
     $("shareBtn").hidden = !isHost;
 }
@@ -871,7 +1160,8 @@ async function createRoom() {
     if (err) { setMenuBusy(false); return menuMsg(err); }
     loadModel().catch(() => { /* shown when the match starts */ });
     menuMsg("Creating room…");
-    net.host(S.name);
+    roomMsg("");
+    net.host(S.name, S.look);
 }
 
 async function joinRoom() {
@@ -884,7 +1174,8 @@ async function joinRoom() {
     if (err) { setMenuBusy(false); return menuMsg(err); }
     loadModel().catch(() => { /* shown when the match starts */ });
     menuMsg(`Joining room ${code}…`);
-    net.join(code, S.name);
+    roomMsg("");
+    net.join(code, S.name, S.look);
 }
 
 async function startTraining(startSource) {
@@ -943,6 +1234,13 @@ $("goalSeg").addEventListener("click", (e) => {
 $("startMatchBtn").addEventListener("click", () => { Sound.init(); net.startMatch(goal); });
 $("shareBtn").addEventListener("click", (e) => share(e.currentTarget));
 $("leaveRoomBtn").addEventListener("click", () => { net.leave(); backToMenu(); });
+$("scanBtn").addEventListener("click", () => { Sound.init(); scanShirt(); });
+$("scanCancel").addEventListener("click", async () => {
+    stopScan();
+    showPanel(net.role ? "room" : "menu");
+    const err = await prepareSource();
+    if (err) roomMsg(err);
+});
 $("againBtn").addEventListener("click", () => net.rematch(goal));
 $("resLeave").addEventListener("click", () => { net.leave(); backToMenu(); });
 
@@ -983,6 +1281,8 @@ document.addEventListener("visibilitychange", async () => {
 });
 
 $("nameInput").value = localStorage.getItem("sz-name") || "";
+loadLook();
+renderSwatches();
 
 // Invite link (?room=CODE): code filled in, ready to join
 const fromLink = cleanCode(new URLSearchParams(location.search).get("room"));
@@ -993,4 +1293,4 @@ if (fromLink.length === CODE_LEN) {
 if (testSrc) $("trainBtn").textContent = "TRAINING (TEST FILE)";
 
 // Exposed for debugging in the console
-window.SZ = { S, O, net, fire, reload };
+window.SZ = { S, O, net, fire, reload, identify };

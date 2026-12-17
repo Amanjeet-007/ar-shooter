@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#0b0d10">
     <title>Strike Zone AR</title>
-    <link rel="stylesheet" href="style.css?v=2">
+    <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
     <!-- Game screen -->
@@ -56,6 +56,7 @@
                 <button id="exitBtn" class="icon" title="Exit">✕</button>
             </div>
         </header>
+        <ol id="board" hidden></ol>
         <div id="feed"></div>
         <div id="status"></div>
         <div id="countdown" hidden></div>
@@ -83,6 +84,7 @@
         <div id="result" class="overlay" hidden>
             <h2 id="resTitle">VICTORY</h2>
             <p id="resScore"></p>
+            <ol id="resBoard"></ol>
             <div class="actions">
                 <button id="againBtn" class="big">PLAY AGAIN</button>
                 <p id="resWait" class="wait">Waiting for the host to start a rematch…</p>
@@ -95,14 +97,14 @@
     <section id="menu" class="panel">
         <div class="card">
             <h1>STRIKE ZONE <span>AR</span></h1>
-            <p class="sub">v0.2 · training and online 1v1</p>
+            <p class="sub">v0.3 · training and online, 2–6 players</p>
 
             <label class="field">
                 <span>Your name</span>
                 <input id="nameInput" maxlength="16" placeholder="Player" autocomplete="nickname">
             </label>
 
-            <div class="divider"><span>Online 1v1</span></div>
+            <div class="divider"><span>Online · 2–6 players</span></div>
             <button id="createBtn" class="big">CREATE ROOM</button>
             <div class="join">
                 <input id="codeInput" maxlength="5" placeholder="CODE" autocomplete="off" autocapitalize="characters"
@@ -135,6 +137,14 @@
             <div class="roomcode"><span>ROOM CODE</span><b id="roomCode">·····</b></div>
             <button id="shareBtn" class="ghost wide">Share invite link</button>
             <ul id="roster"></ul>
+            <p id="lookWarn" class="warn" hidden></p>
+            <div id="myLook">
+                <div class="lookhead">Your clothes <small>so other cameras can tell who you are</small></div>
+                <div class="lookrow"><span>Shirt</span><div class="swatches" id="shirtSw"></div></div>
+                <div class="lookrow"><span>Pants</span><div class="swatches" id="pantsSw"></div></div>
+                <button id="scanBtn" class="ghost wide">📷 SCAN MY SHIRT (SELFIE)</button>
+                <p class="note">Everyone should wear a clearly different shirt colour. In 1v1 colours are optional.</p>
+            </div>
             <div id="hostOpts">
                 <span>First to</span>
                 <div class="seg" id="goalSeg">
@@ -151,6 +161,20 @@
         </div>
     </section>
 
+    <!-- Selfie shirt scan -->
+    <section id="scan" class="panel" hidden>
+        <div class="card">
+            <h2>Scan your shirt</h2>
+            <p class="sub">Hold the phone at arm's length so your shoulders and chest are in view.</p>
+            <div class="scanview">
+                <video id="scanCam" playsinline muted autoplay></video>
+                <div id="scanCount"></div>
+            </div>
+            <p id="scanMsg" class="msg"></p>
+            <button id="scanCancel" class="ghost wide">CANCEL</button>
+        </div>
+    </section>
+
     <!-- Kill photo gallery -->
     <section id="gallery" class="panel" hidden>
         <div class="card wide">
@@ -163,7 +187,7 @@
         </div>
     </section>
 
-    <script src="hit.js?v=2"></script>
-    <script type="module" src="game.js?v=2"></script>
+    <script src="hit.js?v=3"></script>
+    <script type="module" src="game.js?v=3"></script>
 </body>
 </html>
