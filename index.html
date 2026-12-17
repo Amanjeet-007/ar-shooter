@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#0b0d10">
     <title>Strike Zone AR</title>
-    <link rel="stylesheet" href="style.css?v=8">
+    <link rel="stylesheet" href="style.css?v=10">
 </head>
 <body>
     <!-- Game screen -->
@@ -106,7 +106,7 @@
     <section id="menu" class="panel">
         <div class="card">
             <h1>STRIKE ZONE <span>AR</span></h1>
-            <p class="sub">v0.6 · teams, ammo crates, motion controls</p>
+            <p class="sub">v0.6 · teams and motion controls</p>
 
             <label class="field">
                 <span>Your name</span>
@@ -119,7 +119,7 @@
             </button>
             <button class="trigrow" data-motion>
                 <span class="ti">📱</span>
-                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick phone down = reload, twist = next weapon</small></span>
+                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick down = reload, twist = switch gun</small></span>
                 <span class="switch"><i></i></span>
             </button>
 
@@ -145,7 +145,6 @@
                 <li>Point the crosshair at a person and tap anywhere (or <b>FIRE</b>) to shoot.</li>
                 <li>Hit the head for the most damage: a headshot kills with any weapon except the SMG.</li>
                 <li>Weapons: pistol, SMG (hold to fire), shotgun (close range), sniper (🔭 scope zooms 3×).</li>
-                <li>📦 Limited ammo: ammo crates appear around you. Turn and walk to find them, then hold the crosshair on one.</li>
                 <li>Bluetooth remote or game controller: set it up with <b>🎮 Bluetooth trigger</b>.</li>
                 <li>Keyboard: <b>Space</b> fire · <b>1–4</b> weapon · <b>Z</b> scope · <b>R</b> reload · <b>K</b> skeleton.</li>
             </ul>
@@ -193,14 +192,6 @@
                         <button data-mode="teams">Teams</button>
                     </div>
                 </div>
-                <div class="setrow2">
-                    <span>Ammo</span>
-                    <div class="seg" id="ammoSeg">
-                        <button data-ammo="unlimited">Unlimited</button>
-                        <button data-ammo="limited">Limited + crates</button>
-                    </div>
-                </div>
-                <p class="setnote" id="ammoNote" hidden>📦 Ammo crates appear around each player. Turn around and walk to find them, hold the crosshair on one to grab it.</p>
                 <div class="setlabel">Weapons</div>
                 <div class="presets" id="presets"></div>
                 <div class="wcards" id="wcards"></div>
@@ -212,7 +203,7 @@
             </button>
             <button class="trigrow" data-motion>
                 <span class="ti">📱</span>
-                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick phone down = reload, twist = next weapon</small></span>
+                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick down = reload, twist = switch gun</small></span>
                 <span class="switch"><i></i></span>
             </button>
             <button id="startMatchBtn" class="big">START MATCH</button>
@@ -316,7 +307,7 @@
         </div>
     </section>
 
-    <script src="hit.js?v=8"></script>
-    <script type="module" src="game.js?v=8"></script>
+    <script src="hit.js?v=9"></script>
+    <script type="module" src="game.js?v=10"></script>
 </body>
 </html>

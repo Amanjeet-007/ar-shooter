@@ -12,7 +12,7 @@
      get the same state snapshots and events.
    - Times are sent as "ms remaining", so phone clocks don't matter.
    ========================================================= */
-import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=6";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=7";
 
 const PEER_SRC = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIX = "strikezone-v1-";
@@ -28,14 +28,13 @@ const COUNTDOWN_MS = 3000;
 export const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LEN);
 const ALL_WEAPONS = WEAPON_LIST.map((w) => w.id);
 
-// Match settings chosen by the host: kills to win, allowed weapons, mode, ammo
+// Match settings chosen by the host: kills to win, allowed weapons, mode
 export function cleanSettings(x) {
     const goal = [3, 5, 10].includes(x && x.goal) ? x.goal : 5;
     let weapons = Array.isArray(x && x.weapons) ? ALL_WEAPONS.filter((id) => x.weapons.includes(id)) : ALL_WEAPONS;
     if (!weapons.length) weapons = ALL_WEAPONS;
     const mode = x && x.mode === "teams" ? "teams" : "ffa";
-    const ammo = x && x.ammo === "limited" ? "limited" : "unlimited";
-    return { goal, weapons, mode, ammo };
+    return { goal, weapons, mode };
 }
 export const TEAMS = ["RED", "BLUE"];
 
@@ -264,14 +263,13 @@ export function makeNet(h) {
             goal: settings.goal,
             weapons: settings.weapons,
             mode: settings.mode,
-            ammo: settings.ammo,
             winTeam: -1,
             winner: -1,
             countUntil: now + COUNTDOWN_MS,
             players,
             p: players.map(() => ({ hp: MAX_HP, k: 0, d: 0, deadUntil: 0, shieldUntil: now + COUNTDOWN_MS + SHIELD_MS, lastHit: 0, gone: false })),
         };
-        const info = { players, goal: M.goal, weapons: M.weapons, mode: M.mode, ammo: M.ammo };
+        const info = { players, goal: M.goal, weapons: M.weapons, mode: M.mode };
         roster.forEach((r, i) => send(r.conn, { t: "start", ...info, you: i }));
         h.onStart({ ...info, you: 0 });
         broadcast();
@@ -408,7 +406,7 @@ export function makeNet(h) {
         } else if (m.t === "deny") {
             fail(String(m.why || "The host declined."));
         } else if (m.t === "start") {
-            const st = cleanSettings({ goal: m.goal, weapons: m.weapons, mode: m.mode, ammo: m.ammo });
+            const st = cleanSettings({ goal: m.goal, weapons: m.weapons, mode: m.mode });
             h.onStart({ players: cleanPlayers(m.players), ...st, you: m.you | 0 });
         } else if (m.t === "state" && m.s) {
             h.onState(m.s);

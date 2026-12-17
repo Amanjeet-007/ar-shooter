@@ -816,3 +816,30 @@ body.scoped #scope.hot b { transform: scale(1.6); }
 #sbMe.t1, #sbOpp.t1 { color: #6aa8ff; }
 .ammo span.none { color: var(--accent); opacity: 1; }
 #gunwrap { will-change: transform, translate, rotate; }
+
+/* ---------- v0.6.1: never wider than the phone ---------- */
+.panel { grid-template-columns: minmax(0, 1fr); justify-items: center; }
+.card, .card.wide { max-width: 100%; min-width: 0; }
+html, body { max-width: 100%; overflow-x: hidden; }
+h1 { font-size: clamp(22px, 7.6vw, 30px); letter-spacing: 0.1em; white-space: nowrap; }
+.trigrow .tt small.motionState { white-space: normal; line-height: 1.3; }
+.sethead { flex-wrap: wrap; gap: 2px 10px; }
+#roster li .who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#roster li small { flex: none; margin-left: 8px; }
+#top .row { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+#top .row .stats { order: 5; }
+#top > .pill { min-width: 0; }
+#pname { overflow: hidden; text-overflow: ellipsis; max-width: 40vw; }
+@media (max-width: 420px) {
+    #top { gap: 6px; }
+    #top .row { gap: 5px; }
+    .pill { padding: 6px 9px; font-size: 12px; gap: 7px; letter-spacing: 0.03em; }
+    #top .icon { height: 32px; min-width: 32px; padding: 0 7px; font-size: 13px; }
+}
+#top .row { margin-left: auto; }
+@media (max-width: 520px) {
+    #scorebar { position: static; transform: none; gap: 8px; }
+    #scorebar b { font-size: 15px; }
+}
+#board { width: max-content; max-width: 52vw; }
+#board li span:not(.look) { max-width: none; flex: 1 1 auto; }
