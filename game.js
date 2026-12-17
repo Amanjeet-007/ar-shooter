@@ -1,5 +1,5 @@
 /* =========================================================
-   Strike Zone AR, v0.5 (Bluetooth trigger, host weapon choice, 4 weapons, online 2–6 players)
+   Strike Zone AR, v0.6 (teams, ammo crates, motion controls, Bluetooth trigger, 4 weapons)
    - Back camera fills the screen; a pose model finds people.
    - The crosshair is the screen centre (= the frame centre, since
      the video is "object-fit: cover" and centred).
@@ -10,9 +10,10 @@
                kills and respawns; every phone draws its state.
    ========================================================= */
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-import { makeNet, cleanCode, CODE_LEN, MAX_HP } from "./net.js?v=5";
-import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=5";
+import { makeNet, cleanCode, CODE_LEN, MAX_HP, TEAMS } from "./net.js?v=6";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=6";
 import { makeTrigger, bindingLabel, ALT_ACTIONS } from "./trigger.js?v=5";
+import { makeMotion, angleDiff } from "./motion.js?v=7";
 import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=5";
 
 const Hit = window.Hit;
@@ -20,6 +21,11 @@ const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
 const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
 
 const SWITCH_MS = 350;       // weapon change time
+const TEAM_COLORS = ["#ff5a5e", "#4d9bff"];
+// Ammo crates: placed in a compass direction around the player (needs the motion sensors);
+// without sensors they appear on screen and are picked up with a tap
+const CRATE = { first: 8000, every: 22000, max: 2, holdMs: 900, grab: 0.17, life: 90000 };
+const FOV_LONG = 60;         // rough camera field of view along the screen's long side, degrees
 const FAR_SIZE = 0.07;       // person smaller than this (share of frame) = far: scope crop helps
 const TRAIN_RESPAWN_MS = 4000;
 const LOST_MS = 1500;        // forget a person not seen for this long
@@ -60,6 +66,12 @@ const S = {
     weapon: WEAPONS.pistol,
     allowed: WEAPON_LIST.map((w) => w.id),   // weapons this match lets you use
     mags: {},                // ammo left in the weapons not in hand
+    reserve: {},             // spare rounds per weapon (limited ammo)
+    limited: false,
+    noAmmoAt: 0,
+    crates: [],
+    nextCrateAt: 0,
+    lastTick: 0,
     ammo: WEAPONS.pistol.mag,
     switching: false,
     switchToken: 0,
@@ -79,10 +91,14 @@ const S = {
 };
 
 // Online match as last told by the host (times converted to this phone's clock)
-const O = { players: [], you: 0, goal: 5, weapons: [], st: "", winner: -1, countUntil: 0, p: [] };
+const O = { players: [], you: 0, goal: 5, weapons: [], mode: "ffa", ammo: "unlimited", st: "", winner: -1, winTeam: -1, countUntil: 0, p: [] };
 const ALL_IDS = WEAPON_LIST.map((w) => w.id);
 const meP = () => O.p[O.you];
 const nameOf = (i) => (O.players[i] && O.players[i].name) || "?";
+const teamOf = (i) => (O.players[i] && O.players[i].team) || 0;
+const isTeams = () => O.mode === "teams";
+const isEnemy = (i) => i !== O.you && (!isTeams() || teamOf(i) !== teamOf(O.you));
+const teamScores = () => [0, 1].map((t) => O.players.reduce((n, p, i) => n + (p.team === t && O.p[i] ? O.p[i].k : 0), 0));
 
 const buzz = (p) => { try { navigator.vibrate?.(p); } catch { /* not supported */ } };
 
@@ -147,6 +163,8 @@ const Sound = (() => {
             else { burst(0.22, 0.9, 6500); tone("sine", 150, 45, 0.18, 0.8); }
         },
         scope() { tone("triangle", 500, 950, 0.08, 0.12); },
+        pickup() { tone("triangle", 660, 0, 0.08, 0.25); tone("triangle", 990, 0, 0.14, 0.25, 0.08); tone("triangle", 1320, 0, 0.16, 0.2, 0.16); },
+        crate() { tone("sine", 880, 0, 0.07, 0.15); tone("sine", 880, 0, 0.07, 0.15, 0.14); },
         swap() { tone("square", 700, 0, 0.03, 0.12); tone("square", 480, 0, 0.04, 0.14, 0.15); },
         empty() { tone("square", 1900, 0, 0.03, 0.12); },
         reload(ms) { tone("square", 900, 0, 0.04, 0.18); tone("square", 620, 0, 0.05, 0.22, ms / 1000 - 0.25); },
@@ -426,13 +444,163 @@ function frame() {
     if (t) {
         if (S.mode === "online") {
             const p = t.who >= 0 ? O.p[t.who] : null;
-            red = !!p && !p.deadUntil && !p.gone;
+            red = !!p && !p.deadUntil && !p.gone && isEnemy(t.who);
         } else red = !t.deadUntil;
     }
     $("crosshair").classList.toggle("on", red);
     $("scope").classList.toggle("hot", red);
     if (S.mode === "online") onlineFrame(now);
+    updateCrates(now);
     draw(now, w, h);
+    sway();
+}
+
+// The gun lags and tilts with the phone's movement
+function sway() {
+    motion.decay();
+    const m = motion.st;
+    const c = (v, a) => Math.max(-a, Math.min(a, v));
+    gunwrap.style.translate = `${c(m.swayX, 18).toFixed(1)}px ${c(m.swayY, 14).toFixed(1)}px`;
+    gunwrap.style.rotate = `${c(m.swayR, 6).toFixed(2)}deg`;
+}
+
+/* ---------------- Ammo crates ---------------- */
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+function cratesOn() {
+    if (!S.limited || !S.running) return false;
+    if (S.mode !== "online") return true;
+    const me = meP();
+    return O.st === "play" && !!me && !me.deadUntil;
+}
+
+function spawnCrate(now) {
+    const c = { born: now, hold: 0 };
+    if (motion.st.ok) {
+        // Somewhere behind or beside you: you have to turn (and walk) to find it
+        c.heading = (motion.st.heading + (Math.random() < 0.5 ? -1 : 1) * rnd(60, 170) + 360) % 360;
+        c.pitch = rnd(-6, 4);
+    } else {
+        c.fixed = true;
+        c.fx = rnd(0.22, 0.78);
+        c.fy = rnd(0.3, 0.55);
+    }
+    S.crates.push(c);
+    Sound.crate();
+    feed(c.fixed ? "📦 AMMO CRATE · TAP IT" : "📦 AMMO CRATE NEARBY · LOOK AROUND", "info");
+}
+
+// Where the crate is on screen (x, y) and whether it is in view
+function crateScreen(c) {
+    if (c.fixed) return { x: c.fx * innerWidth, y: c.fy * innerHeight, on: true };
+    const land = innerWidth >= innerHeight;
+    const long = FOV_LONG / S.zoom;
+    const fovX = land ? long : (long * innerWidth) / innerHeight;
+    const fovY = land ? (long * innerHeight) / innerWidth : long;
+    const x = innerWidth / 2 + (angleDiff(motion.st.heading, c.heading) / fovX) * innerWidth;
+    const y = innerHeight / 2 - ((c.pitch - motion.st.pitch) / fovY) * innerHeight;
+    return { x, y, on: x > 20 && x < innerWidth - 20 && y > 60 && y < innerHeight - 60 };
+}
+
+function updateCrates(now) {
+    const dt = Math.min(100, now - (S.lastTick || now));
+    S.lastTick = now;
+    if (!cratesOn()) return;
+    if (!S.nextCrateAt) S.nextCrateAt = now + CRATE.first;
+    S.crates = S.crates.filter((c) => now - c.born < CRATE.life);
+    if (now >= S.nextCrateAt) {
+        S.nextCrateAt = now + CRATE.every;
+        if (S.crates.length < CRATE.max) spawnCrate(now);
+    }
+    const grab = CRATE.grab * Math.min(innerWidth, innerHeight);
+    for (const c of [...S.crates]) {
+        const p = crateScreen(c);
+        Object.assign(c, { sx: p.x, sy: p.y, on: p.on });
+        const aimed = !c.fixed && p.on && Math.hypot(p.x - innerWidth / 2, p.y - innerHeight / 2) < grab;
+        c.hold = aimed ? c.hold + dt : Math.max(0, c.hold - dt * 2);
+        if (c.hold >= CRATE.holdMs) collectCrate(c, now);
+    }
+}
+
+function collectCrate(c, now) {
+    S.crates = S.crates.filter((x) => x !== c);
+    const got = [];
+    for (const W of WEAPON_LIST) {
+        if (!S.allowed.includes(W.id) || !W.crate) continue;
+        S.reserve[W.id] = (S.reserve[W.id] || 0) + W.crate;
+        got.push(W.short);
+    }
+    Sound.pickup();
+    buzz([30, 30, 60]);
+    floatText("AMMO +", now, true);
+    feed(`📦 AMMO + ${got.join(" ") || "PISTOL"}`, "info");
+    hud();
+    if (S.ammo === 0) reload();
+}
+
+function drawCrates(now) {
+    if (!cratesOn()) return;
+    const cx = innerWidth / 2, cy = innerHeight / 2;
+    for (const c of S.crates) {
+        if (c.sx == null) continue;
+        if (c.on) {
+            const bob = Math.sin(now / 280) * 4;
+            const sz = 46;
+            const x = c.sx - sz / 2, y = c.sy - sz / 2 + bob;
+            ctx.save();
+            ctx.shadowColor = "rgba(255,210,63,0.9)";
+            ctx.shadowBlur = 18;
+            ctx.fillStyle = "#8a5a2b";
+            ctx.fillRect(x, y, sz, sz);
+            ctx.shadowBlur = 0;
+            ctx.strokeStyle = "#ffd23f";
+            ctx.lineWidth = 3;
+            ctx.strokeRect(x, y, sz, sz);
+            ctx.strokeStyle = "rgba(0,0,0,0.35)";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x, y); ctx.lineTo(x + sz, y + sz);
+            ctx.moveTo(x + sz, y); ctx.lineTo(x, y + sz);
+            ctx.stroke();
+            ctx.fillStyle = "#ffd23f";
+            ctx.font = "900 11px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("AMMO", c.sx, y - 6);
+            ctx.restore();
+            if (c.fixed) {
+                ctx.fillStyle = "#fff";
+                ctx.font = "800 12px system-ui, sans-serif";
+                ctx.textAlign = "center";
+                ctx.fillText("TAP", c.sx, y + sz + 16);
+            }
+        } else {
+            // Arrow at the screen edge pointing to it
+            const a = Math.atan2(c.sy - cy, c.sx - cx);
+            const rx = cx - 34, ry = cy - 90;
+            const k = Math.min(Math.abs(rx / Math.cos(a)), Math.abs(ry / Math.sin(a)));
+            const ex = cx + Math.cos(a) * k, ey = cy + Math.sin(a) * k;
+            ctx.save();
+            ctx.translate(ex, ey);
+            ctx.rotate(a);
+            ctx.fillStyle = "#ffd23f";
+            ctx.beginPath();
+            ctx.moveTo(16, 0); ctx.lineTo(-8, -11); ctx.lineTo(-8, 11);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+            ctx.font = "18px system-ui, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("📦", ex - Math.cos(a) * 28, ey - Math.sin(a) * 28 + 6);
+        }
+        // Pick-up progress around the crosshair
+        if (c.hold > 0) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, 34, -Math.PI / 2, -Math.PI / 2 + (c.hold / CRATE.holdMs) * Math.PI * 2);
+            ctx.strokeStyle = "#ffd23f";
+            ctx.lineWidth = 5;
+            ctx.stroke();
+        }
+    }
 }
 
 /* ---------------- Shooting ---------------- */
@@ -597,6 +765,11 @@ function onlineShot(t, part, mult, now) {
         floatText("NOT RECOGNISED", now);
         return;
     }
+    if (!isEnemy(t.who)) {
+        Sound.unknown();
+        floatText("TEAMMATE", now);
+        return;
+    }
     const p = O.p[t.who];
     if (!p || p.gone || p.deadUntil) return;
     if (p.shieldUntil > now) {
@@ -610,9 +783,26 @@ function onlineShot(t, part, mult, now) {
     net.sendHit(t.who, part, S.weapon.id, mult);
 }
 
+const reserveOf = (id) => (S.limited ? S.reserve[id] ?? 0 : Infinity);
+
+function resetAmmo() {
+    S.reserve = Object.fromEntries(WEAPON_LIST.map((W) => [W.id, W.reserve]));
+    S.mags = {};
+    S.ammo = S.weapon.mag;
+}
+
+function noAmmo() {
+    const now = performance.now();
+    if (now - S.noAmmoAt < 1200) return;
+    S.noAmmoAt = now;
+    Sound.empty();
+    floatText("NO AMMO · FIND A CRATE 📦", now);
+}
+
 function reload() {
     const W = S.weapon;
     if (!S.running || S.reloading || S.switching || S.ammo === W.mag) return;
+    if (reserveOf(W.id) <= 0) { noAmmo(); return; }
     setScope(false);
     S.reloading = true;
     const token = ++S.reloadToken;
@@ -621,7 +811,9 @@ function reload() {
     hud();
     setTimeout(() => {
         if (token !== S.reloadToken) return;     // weapon was switched meanwhile
-        S.ammo = W.mag;
+        const take = Math.min(W.mag - S.ammo, reserveOf(W.id));
+        S.ammo += take;
+        if (S.limited) S.reserve[W.id] -= take;
         S.reloading = false;
         gunwrap.classList.remove("reloading");
         hud();
@@ -642,6 +834,7 @@ function applyState(s) {
     O.st = s.st;
     O.goal = s.goal || O.goal;
     O.winner = s.winner;
+    O.winTeam = s.winTeam ?? -1;
     O.countUntil = s.st === "count" ? now + (s.count || 0) : 0;
     O.p = (s.p || []).slice(0, 6).map((p) => ({
         hp: p.hp,
@@ -685,8 +878,7 @@ function onEvent(ev) {
         }
     } else if (ev.k === "respawn" && ev.who === O.you) {
         feed("RESPAWNED · SHIELD 1.5s", "info");
-        S.mags = {};
-        S.ammo = S.weapon.mag;
+        resetAmmo();
         hud();
     } else if (ev.k === "left") {
         feed(`${nameOf(ev.who)} LEFT`, "info");
@@ -696,6 +888,8 @@ function onEvent(ev) {
         setTimeout(() => showCountdown(""), 900);
     } else if (ev.k === "shield" && ev.by === O.you) {
         floatText("SHIELD", now);
+    } else if (ev.k === "friendly" && ev.by === O.you) {
+        floatText("TEAMMATE", now);
     }
 }
 
@@ -727,8 +921,8 @@ function showCountdown(text, go = false) {
 // Players sorted by kills (then fewer deaths)
 function ranking() {
     return O.players
-        .map((pl, i) => ({ i, name: pl.name, look: pl.look, ...(O.p[i] || { k: 0, d: 0 }) }))
-        .sort((a, b) => a.gone - b.gone || b.k - a.k || a.d - b.d);
+        .map((pl, i) => ({ i, name: pl.name, look: pl.look, team: pl.team || 0, ...(O.p[i] || { k: 0, d: 0 }) }))
+        .sort((a, b) => a.gone - b.gone || (isTeams() ? a.team - b.team : 0) || b.k - a.k || a.d - b.d);
 }
 
 function lookDots(look) {
@@ -743,17 +937,24 @@ function lookDots(look) {
 }
 
 function showResult() {
-    const won = O.winner === O.you;
+    const teams = isTeams() && O.winTeam >= 0;
+    const won = teams ? O.winTeam === teamOf(O.you) : O.winner === O.you;
     const r = $("result");
     r.classList.toggle("win", won);
     r.classList.toggle("lose", !won);
-    $("resTitle").textContent = won ? "VICTORY" : `${nameOf(O.winner).toUpperCase()} WINS`;
-    $("resScore").textContent = `First to ${O.goal} kills`;
+    if (teams) {
+        const ts = teamScores();
+        $("resTitle").textContent = won ? "VICTORY" : "DEFEAT";
+        $("resScore").textContent = `${TEAMS[O.winTeam]} TEAM WINS · ${TEAMS[0]} ${ts[0]} – ${ts[1]} ${TEAMS[1]}`;
+    } else {
+        $("resTitle").textContent = won ? "VICTORY" : `${nameOf(O.winner).toUpperCase()} WINS`;
+        $("resScore").textContent = `First to ${O.goal} kills`;
+    }
     const list = $("resBoard");
     list.innerHTML = "";
     ranking().forEach((p, n) => {
         const li = document.createElement("li");
-        if (p.i === O.you) li.className = "me";
+        li.className = [p.i === O.you ? "me" : "", isTeams() ? `t${p.team}` : ""].join(" ").trim();
         const name = document.createElement("span");
         name.textContent = `${n + 1}. ${p.name}${p.gone ? " (left)" : ""}`;
         const score = document.createElement("b");
@@ -799,7 +1000,9 @@ function draw(now, w, h) {
             const pl = t.who >= 0 ? O.p[t.who] : null;
             if (pl) {
                 const look = O.players[t.who].look;
-                drawTag(p.x, p.y, nameOf(t.who).toUpperCase(), pl.hp, pl.deadUntil, pl.shieldUntil > now, now, look && look.shirt && look.shirt.hex);
+                const ally = !isEnemy(t.who);
+                const label = `${nameOf(t.who).toUpperCase()}${ally ? " · ALLY" : ""}`;
+                drawTag(p.x, p.y, label, pl.hp, pl.deadUntil, pl.shieldUntil > now, now, look && look.shirt && look.shirt.hex, isTeams() ? TEAM_COLORS[teamOf(t.who)] : null);
             } else {
                 drawUnknown(p.x, p.y);
             }
@@ -821,6 +1024,8 @@ function draw(now, w, h) {
         ctx.setLineDash([]);
     }
 
+    drawCrates(now);
+
     S.floats = S.floats.filter((f) => now - f.born < 800);
     ctx.textAlign = "center";
     for (const f of S.floats) {
@@ -839,7 +1044,7 @@ function draw(now, w, h) {
 
 const clampTag = (x, y, W) => [Math.max(W / 2 + 6, Math.min(innerWidth - W / 2 - 6, x)), Math.max(70, Math.min(innerHeight - 60, y))];
 
-function drawTag(x, y, name, hp, deadUntil, shield, now, swatch) {
+function drawTag(x, y, name, hp, deadUntil, shield, now, swatch, color) {
     const W = 112;
     [x, y] = clampTag(x, y, W);
     const dead = deadUntil > now;
@@ -848,7 +1053,7 @@ function drawTag(x, y, name, hp, deadUntil, shield, now, swatch) {
     ctx.font = "800 13px system-ui, sans-serif";
     ctx.lineWidth = 3;
     ctx.strokeStyle = "rgba(0,0,0,0.75)";
-    ctx.fillStyle = dead ? "#ff6b6b" : shield ? "#7dd3fc" : "#ffffff";
+    ctx.fillStyle = dead ? "#ff6b6b" : shield ? "#7dd3fc" : color || "#ffffff";
     const text = dead ? `ELIMINATED · ${Math.ceil((deadUntil - now) / 1000)}` : shield ? `🛡 ${name}` : name;
     ctx.strokeText(text, x, y - 8);
     ctx.fillText(text, x, y - 8);
@@ -1029,15 +1234,26 @@ function hud() {
     $("reloadBtn").textContent = S.switching ? "SWITCHING…" : S.reloading ? "RELOADING…" : "RELOAD";
     $("reloadBtn").classList.toggle("busy", S.reloading || S.switching);
     $("wname").textContent = S.weapon.name;
-    $("mag").textContent = S.weapon.mag;
+    const spare = reserveOf(S.weapon.id);
+    $("mag").textContent = spare === Infinity ? "∞" : spare;
+    $("mag").classList.toggle("none", spare === 0);
     $("scopeBtn").hidden = !S.weapon.zoom;
 
     if (S.mode === "online") {
         const me = meP() || { hp: MAX_HP, k: 0 };
         const rank = ranking();
-        $("sbMe").textContent = `YOU ${me.k}`;
-        $("sbScore").textContent = `#${rank.findIndex((p) => p.i === O.you) + 1}`;
-        $("sbOpp").textContent = `FIRST TO ${O.goal}`;
+        if (isTeams()) {
+            const ts = teamScores();
+            $("sbMe").textContent = `${TEAMS[0]} ${ts[0]}`;
+            $("sbScore").textContent = `· ${O.goal} ·`;
+            $("sbOpp").textContent = `${ts[1]} ${TEAMS[1]}`;
+        } else {
+            $("sbMe").textContent = `YOU ${me.k}`;
+            $("sbScore").textContent = `#${rank.findIndex((p) => p.i === O.you) + 1}`;
+            $("sbOpp").textContent = `FIRST TO ${O.goal}`;
+        }
+        $("sbMe").className = isTeams() ? "t0" : "";
+        $("sbOpp").className = isTeams() ? "t1" : "";
         const f = me.hp / MAX_HP;
         $("hpFill").style.width = `${f * 100}%`;
         $("hpFill").style.background = f > 0.5 ? "#4ade80" : f > 0.25 ? "#ffd23f" : "#ff3b3b";
@@ -1048,7 +1264,7 @@ function hud() {
         const now = performance.now();
         for (const p of rank) {
             const li = document.createElement("li");
-            li.className = [p.i === O.you ? "me" : "", p.gone ? "gone" : p.deadUntil > now ? "dead" : ""].join(" ").trim();
+            li.className = [p.i === O.you ? "me" : "", p.gone ? "gone" : p.deadUntil > now ? "dead" : "", isTeams() ? `t${p.team}` : ""].join(" ").trim();
             const name = document.createElement("span");
             name.textContent = `${p.deadUntil > now ? "☠ " : ""}${p.name}`;
             const k = document.createElement("b");
@@ -1094,7 +1310,7 @@ function readName() {
     return S.name;
 }
 
-async function enterStage(mode, allowed = ALL_IDS) {
+async function enterStage(mode, allowed = ALL_IDS, opts = {}) {
     S.mode = mode;
     const first = WEAPONS[allowed.includes("pistol") ? "pistol" : allowed[0]];
     Object.assign(S, {
@@ -1102,6 +1318,10 @@ async function enterStage(mode, allowed = ALL_IDS) {
         weapon: first, mags: {}, ammo: first.mag, switching: false, trigger: false,
         reloading: false, floats: [], stats: { shots: 0, hits: 0, heads: 0, kills: 0, score: 0 },
     });
+    S.limited = mode === "training" || opts.ammo === "limited";
+    S.crates = [];
+    S.nextCrateAt = 0;
+    resetAmmo();
     S.reloadToken++;
     S.switchToken++;
     gunwrap.classList.remove("reloading", "switching");
@@ -1279,6 +1499,24 @@ async function scanShirt() {
     }
 }
 
+/* ---------------- Motion: tilt gestures, gun sway, compass ---------------- */
+const motion = makeMotion({
+    active: () => S.running && !S.switching,
+    onFlick() { if (S.ammo < S.weapon.mag) { reload(); floatText("RELOAD", performance.now()); } },
+    onTwist() { if (S.allowed.length > 1) nextWeapon(); },
+});
+motion.request().catch(() => { /* iPhone: asked again on the first tap */ });
+
+function renderMotionRows() {
+    const on = motion.st.gestures;
+    for (const row of document.querySelectorAll("[data-motion]")) {
+        row.classList.toggle("on", on);
+        row.querySelector(".motionState").textContent = on
+            ? "On · flick phone down = reload, twist = next weapon"
+            : "Off · flick phone down = reload, twist = next weapon";
+    }
+}
+
 /* ---------------- Bluetooth trigger ---------------- */
 const trig = makeTrigger({
     active: () => S.running,
@@ -1420,13 +1658,16 @@ const net = makeNet({
         O.you = info.you;
         O.goal = info.goal;
         O.weapons = info.weapons;
+        O.mode = info.mode;
+        O.ammo = info.ammo;
+        O.winTeam = -1;
         O.p = [];
         stopScan();
         trig.setTesting(false);
         showPanel(null);
         roomMsg("");
         prepareSource().then((err) => { if (err) status(err); });
-        enterStage("online", info.weapons);
+        enterStage("online", info.weapons, { ammo: info.ammo });
     },
     onState: applyState,
     onEvent,
@@ -1463,6 +1704,9 @@ function renderSettings(st, isHost) {
     box.classList.toggle("readonly", !isHost);
     $("setBy").textContent = isHost ? "You choose · everyone sees it" : "Set by the host";
     for (const b of $("goalSeg").children) b.classList.toggle("on", Number(b.dataset.goal) === st.goal);
+    for (const b of $("modeSeg").children) b.classList.toggle("on", b.dataset.mode === st.mode);
+    for (const b of $("ammoSeg").children) b.classList.toggle("on", b.dataset.ammo === st.ammo);
+    $("ammoNote").hidden = st.ammo !== "limited";
 
     const pre = $("presets");
     pre.innerHTML = "";
@@ -1505,6 +1749,7 @@ function renderSettings(st, isHost) {
 }
 
 function renderRoom(r) {
+    const teamsOn = !!r.settings && r.settings.mode === "teams";
     $("roomCode").textContent = r.code;
     const list = $("roster");
     list.innerHTML = "";
@@ -1515,6 +1760,12 @@ function renderRoom(r) {
         const span = document.createElement("span");
         span.textContent = p.name;
         who.append(lookDots(p.look), span);
+        if (teamsOn) {
+            const pill = document.createElement("span");
+            pill.className = `tpill t${p.team || 0}`;
+            pill.textContent = TEAMS[p.team || 0];
+            who.prepend(pill);
+        }
         const tag = document.createElement("small");
         tag.textContent = [i === 0 ? "HOST" : "", i === r.you ? "YOU" : ""].filter(Boolean).join(" · ");
         li.append(who, tag);
@@ -1544,16 +1795,22 @@ function renderRoom(r) {
     $("lookWarn").hidden = !warns.length;
 
     const isHost = r.role === "host";
-    const enough = r.players.length >= 2;
+    const both = !teamsOn || [0, 1].every((t) => r.players.some((p) => (p.team || 0) === t));
+    const enough = r.players.length >= 2 && both;
+    $("teamPick").hidden = !teamsOn;
+    const mine = (r.players[r.you] && r.players[r.you].team) || 0;
+    for (const b of $("teamSeg").children) b.classList.toggle("on", Number(b.dataset.team) === mine);
+    $("balanceBtn").hidden = !isHost;
     renderSettings(r.settings || { goal: 5, weapons: ALL_IDS }, isHost);
     $("startMatchBtn").hidden = !isHost;
     $("startMatchBtn").disabled = !enough;
-    $("startMatchBtn").textContent = enough ? `START MATCH (${r.players.length} PLAYERS)` : "WAITING FOR PLAYERS…";
+    $("startMatchBtn").textContent = enough ? `START MATCH (${r.players.length} PLAYERS)` : r.players.length < 2 ? "WAITING FOR PLAYERS…" : "BOTH TEAMS NEED A PLAYER";
     $("roomWait").hidden = isHost;
     $("shareBtn").hidden = !isHost;
 }
 
 async function createRoom() {
+    motion.request();          // iPhone asks for motion access; must happen in the tap
     readName();
     Sound.init();
     setMenuBusy(true, "Starting camera…");
@@ -1566,6 +1823,7 @@ async function createRoom() {
 }
 
 async function joinRoom() {
+    motion.request();          // iPhone asks for motion access; must happen in the tap
     const code = cleanCode($("codeInput").value);
     if (code.length !== CODE_LEN) return menuMsg(`Enter the ${CODE_LEN}-letter room code.`);
     readName();
@@ -1580,6 +1838,7 @@ async function joinRoom() {
 }
 
 async function startTraining(startSource) {
+    motion.request();          // iPhone asks for motion access; must happen in the tap
     readName();
     Sound.init();
     setMenuBusy(true, "Starting camera…");
@@ -1631,6 +1890,18 @@ $("goalSeg").addEventListener("click", (e) => {
     if (b) net.setSettings({ goal: Number(b.dataset.goal) });
 });
 $("startMatchBtn").addEventListener("click", () => { Sound.init(); net.startMatch(); });
+$("modeSeg").addEventListener("click", (e) => { const b = e.target.closest("[data-mode]"); if (b) net.setSettings({ mode: b.dataset.mode }); });
+$("ammoSeg").addEventListener("click", (e) => { const b = e.target.closest("[data-ammo]"); if (b) net.setSettings({ ammo: b.dataset.ammo }); });
+$("teamSeg").addEventListener("click", (e) => { const b = e.target.closest("[data-team]"); if (b) net.setTeam(Number(b.dataset.team)); });
+$("balanceBtn").addEventListener("click", () => net.balanceTeams());
+for (const row of document.querySelectorAll("[data-motion]")) {
+    row.addEventListener("click", async () => {
+        const ok = await motion.request();
+        if (!ok) { for (const r of document.querySelectorAll(".motionState")) r.textContent = "Motion sensors blocked: allow them in browser settings"; return; }
+        motion.setGestures(!motion.st.gestures);
+        renderMotionRows();
+    });
+}
 $("shareBtn").addEventListener("click", (e) => share(e.currentTarget));
 $("leaveRoomBtn").addEventListener("click", () => { net.leave(); backToMenu(); });
 $("scanBtn").addEventListener("click", () => { Sound.init(); scanShirt(); });
@@ -1656,6 +1927,13 @@ $("resLeave").addEventListener("click", () => { net.leave(); backToMenu(); });
 $("stage").addEventListener("pointerdown", (e) => {
     if (e.target.closest("button, a, input, label, .overlay")) return;
     e.preventDefault();
+    // Tapping an ammo crate picks it up (crates shown without motion sensors) or explains how
+    const c = S.crates.find((x) => x.on && Math.hypot(x.sx - e.clientX, x.sy - e.clientY) < 50);
+    if (c && cratesOn()) {
+        if (c.fixed) collectCrate(c, performance.now());
+        else floatText("HOLD THE CROSSHAIR ON IT", performance.now());
+        return;
+    }
     S.trigger = true;
     fire();
 });
@@ -1715,5 +1993,6 @@ window.addEventListener("keyup", (e) => {
     if (["Space", "Enter", "NumpadEnter"].includes(e.code)) S.trigger = false;
 });
 
-window.SZ = { S, O, net, fire, reload, identify, switchWeapon, setScope, trig };
+window.SZ = { S, O, net, fire, reload, identify, switchWeapon, setScope, trig, motion, collectCrate };
 renderTrigRows();
+renderMotionRows();

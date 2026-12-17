@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#0b0d10">
     <title>Strike Zone AR</title>
-    <link rel="stylesheet" href="style.css?v=7">
+    <link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
     <!-- Game screen -->
@@ -106,7 +106,7 @@
     <section id="menu" class="panel">
         <div class="card">
             <h1>STRIKE ZONE <span>AR</span></h1>
-            <p class="sub">v0.5 · Bluetooth trigger, host picks the weapons</p>
+            <p class="sub">v0.6 · teams, ammo crates, motion controls</p>
 
             <label class="field">
                 <span>Your name</span>
@@ -116,6 +116,11 @@
                 <span class="ti">🎮</span>
                 <span class="tt"><b>Bluetooth trigger</b><small class="trigState">Not set · tap to set up</small></span>
                 <span class="tgo">›</span>
+            </button>
+            <button class="trigrow" data-motion>
+                <span class="ti">📱</span>
+                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick phone down = reload, twist = next weapon</small></span>
+                <span class="switch"><i></i></span>
             </button>
 
             <div class="divider"><span>Online · 2–6 players</span></div>
@@ -140,6 +145,7 @@
                 <li>Point the crosshair at a person and tap anywhere (or <b>FIRE</b>) to shoot.</li>
                 <li>Hit the head for the most damage: a headshot kills with any weapon except the SMG.</li>
                 <li>Weapons: pistol, SMG (hold to fire), shotgun (close range), sniper (🔭 scope zooms 3×).</li>
+                <li>📦 Limited ammo: ammo crates appear around you. Turn and walk to find them, then hold the crosshair on one.</li>
                 <li>Bluetooth remote or game controller: set it up with <b>🎮 Bluetooth trigger</b>.</li>
                 <li>Keyboard: <b>Space</b> fire · <b>1–4</b> weapon · <b>Z</b> scope · <b>R</b> reload · <b>K</b> skeleton.</li>
             </ul>
@@ -153,6 +159,14 @@
             <div class="roomcode"><span>ROOM CODE</span><b id="roomCode">·····</b></div>
             <button id="shareBtn" class="ghost wide">Share invite link</button>
             <ul id="roster"></ul>
+            <div id="teamPick" hidden>
+                <span>Your team</span>
+                <div class="seg" id="teamSeg">
+                    <button data-team="0" class="red">RED</button>
+                    <button data-team="1" class="blue">BLUE</button>
+                </div>
+                <button id="balanceBtn" class="ghost">⇄ Balance</button>
+            </div>
             <p id="lookWarn" class="warn" hidden></p>
             <div id="myLook">
                 <div class="lookhead">Your clothes <small>so other cameras can tell who you are</small></div>
@@ -172,6 +186,21 @@
                     </div>
                     <span>kills</span>
                 </div>
+                <div class="setrow2">
+                    <span>Mode</span>
+                    <div class="seg" id="modeSeg">
+                        <button data-mode="ffa">Free for all</button>
+                        <button data-mode="teams">Teams</button>
+                    </div>
+                </div>
+                <div class="setrow2">
+                    <span>Ammo</span>
+                    <div class="seg" id="ammoSeg">
+                        <button data-ammo="unlimited">Unlimited</button>
+                        <button data-ammo="limited">Limited + crates</button>
+                    </div>
+                </div>
+                <p class="setnote" id="ammoNote" hidden>📦 Ammo crates appear around each player. Turn around and walk to find them, hold the crosshair on one to grab it.</p>
                 <div class="setlabel">Weapons</div>
                 <div class="presets" id="presets"></div>
                 <div class="wcards" id="wcards"></div>
@@ -180,6 +209,11 @@
                 <span class="ti">🎮</span>
                 <span class="tt"><b>Bluetooth trigger</b><small class="trigState">Not set · tap to set up</small></span>
                 <span class="tgo">›</span>
+            </button>
+            <button class="trigrow" data-motion>
+                <span class="ti">📱</span>
+                <span class="tt"><b>Motion controls</b><small class="motionState">Off · flick phone down = reload, twist = next weapon</small></span>
+                <span class="switch"><i></i></span>
             </button>
             <button id="startMatchBtn" class="big">START MATCH</button>
             <p id="roomWait" class="wait">Waiting for the host to start…</p>
@@ -282,7 +316,7 @@
         </div>
     </section>
 
-    <script src="hit.js?v=5"></script>
-    <script type="module" src="game.js?v=7"></script>
+    <script src="hit.js?v=8"></script>
+    <script type="module" src="game.js?v=8"></script>
 </body>
 </html>

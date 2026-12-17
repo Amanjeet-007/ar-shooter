@@ -12,7 +12,7 @@
      get the same state snapshots and events.
    - Times are sent as "ms remaining", so phone clocks don't matter.
    ========================================================= */
-import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=5";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=6";
 
 const PEER_SRC = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIX = "strikezone-v1-";
@@ -28,13 +28,16 @@ const COUNTDOWN_MS = 3000;
 export const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LEN);
 const ALL_WEAPONS = WEAPON_LIST.map((w) => w.id);
 
-// Match settings chosen by the host: kills to win and the allowed weapons
+// Match settings chosen by the host: kills to win, allowed weapons, mode, ammo
 export function cleanSettings(x) {
     const goal = [3, 5, 10].includes(x && x.goal) ? x.goal : 5;
     let weapons = Array.isArray(x && x.weapons) ? ALL_WEAPONS.filter((id) => x.weapons.includes(id)) : ALL_WEAPONS;
     if (!weapons.length) weapons = ALL_WEAPONS;
-    return { goal, weapons };
+    const mode = x && x.mode === "teams" ? "teams" : "ffa";
+    const ammo = x && x.ammo === "limited" ? "limited" : "unlimited";
+    return { goal, weapons, mode, ammo };
 }
+export const TEAMS = ["RED", "BLUE"];
 
 const cleanName = (s, i) => String(s || "").trim().slice(0, 16) || `Player ${i + 1}`;
 
@@ -90,7 +93,8 @@ export function makeNet(h) {
     let lastRoom = null;
 
     const send = (c, m) => { if (c && c.open) try { c.send(m); } catch { /* ignore */ } };
-    const publicList = () => roster.map((r) => ({ name: r.name, look: r.look }));
+    const publicList = () => roster.map((r) => ({ name: r.name, look: r.look, team: r.team }));
+    const smallerTeam = () => (roster.filter((r) => r.team === 1).length < roster.filter((r) => r.team === 0).length ? 1 : 0);
 
     function cleanup() {
         clearTimeout(joinTimer);
@@ -114,7 +118,7 @@ export function makeNet(h) {
     async function host(name, look) {
         cleanup();
         try { await loadPeer(); } catch { return fail("Couldn't load the online library. Check your internet."); }
-        openRoom({ name: cleanName(name, 0), look: cleanLook(look), conn: null }, 0);
+        openRoom({ name: cleanName(name, 0), look: cleanLook(look), conn: null, team: 0 }, 0);
     }
 
     function openRoom(me, attempt) {
@@ -164,7 +168,10 @@ export function makeNet(h) {
                 if (i >= 0) return;
                 if (M && M.st !== "over") return deny(c, "A match is in progress. Join after it ends.");
                 if (roster.length >= MAX_PLAYERS) return deny(c, `The room is full (${MAX_PLAYERS} players).`);
-                roster.push({ name: cleanName(m.name, roster.length), look: cleanLook(m.look), conn: c });
+                roster.push({ name: cleanName(m.name, roster.length), look: cleanLook(m.look), conn: c, team: smallerTeam() });
+                sendRoom();
+            } else if (m.t === "team" && i > 0 && !(M && M.st !== "over")) {
+                roster[i].team = m.team ? 1 : 0;
                 sendRoom();
             } else if (m.t === "look" && i > 0) {
                 roster[i].look = cleanLook(m.look);
@@ -206,6 +213,19 @@ export function makeNet(h) {
         sendRoom();
     }
 
+    function setTeam(team) {
+        if (role === "host" && roster[0]) { roster[0].team = team ? 1 : 0; sendRoom(); }
+        else if (role === "guest") send(hostConn, { t: "team", team: team ? 1 : 0 });
+    }
+
+    // Host: random, even split
+    function balanceTeams() {
+        if (role !== "host") return;
+        const order = roster.map((r, i) => i).sort(() => Math.random() - 0.5);
+        order.forEach((ri, n) => { roster[ri].team = n % 2; });
+        sendRoom();
+    }
+
     function setLook(look) {
         const l = cleanLook(look);
         if (role === "host" && roster[0]) {
@@ -232,8 +252,10 @@ export function makeNet(h) {
         sendRoom();
     }
 
+    const teamsReady = () => settings.mode !== "teams" || (roster.some((r) => r.team === 0) && roster.some((r) => r.team === 1));
+
     function startMatch() {
-        if (role !== "host" || roster.length < 2) return;
+        if (role !== "host" || roster.length < 2 || !teamsReady()) return;
         const now = performance.now();
         const players = publicList();
         roster.forEach((r, i) => { if (r.conn) r.conn.slot = i; });
@@ -241,13 +263,17 @@ export function makeNet(h) {
             st: "count",
             goal: settings.goal,
             weapons: settings.weapons,
+            mode: settings.mode,
+            ammo: settings.ammo,
+            winTeam: -1,
             winner: -1,
             countUntil: now + COUNTDOWN_MS,
             players,
             p: players.map(() => ({ hp: MAX_HP, k: 0, d: 0, deadUntil: 0, shieldUntil: now + COUNTDOWN_MS + SHIELD_MS, lastHit: 0, gone: false })),
         };
-        roster.forEach((r, i) => send(r.conn, { t: "start", players, goal: M.goal, weapons: M.weapons, you: i }));
-        h.onStart({ players, goal: M.goal, weapons: M.weapons, you: 0 });
+        const info = { players, goal: M.goal, weapons: M.weapons, mode: M.mode, ammo: M.ammo };
+        roster.forEach((r, i) => send(r.conn, { t: "start", ...info, you: i }));
+        h.onStart({ ...info, you: 0 });
         broadcast();
         clearInterval(tickTimer);
         tickTimer = setInterval(tick, 100);
@@ -286,6 +312,7 @@ export function makeNet(h) {
         // No hits faster than the weapon can fire (fake or doubled messages)
         if (now - shooter.lastHit < W.fireDelay * 0.6) return;
         shooter.lastHit = now;
+        if (M.mode === "teams" && M.players[by].team === M.players[to].team) { emit({ k: "friendly", by, to }); return; }
         if (target.shieldUntil > now) { emit({ k: "shield", by, to }); return; }
 
         const dmg = damage(W.id, part, mult);
@@ -296,9 +323,11 @@ export function makeNet(h) {
             target.d++;
             shooter.k++;
             emit({ k: "kill", by, to, part, w: W.id });
-            if (shooter.k >= M.goal) {
+            const teamKills = M.players.reduce((n, p, i) => n + (p.team === M.players[by].team ? M.p[i].k : 0), 0);
+            if (M.mode === "teams" ? teamKills >= M.goal : shooter.k >= M.goal) {
                 M.st = "over";
                 M.winner = by;
+                if (M.mode === "teams") M.winTeam = M.players[by].team;
                 M.p.forEach((p) => { p.deadUntil = 0; });
                 clearInterval(tickTimer);
             }
@@ -313,6 +342,7 @@ export function makeNet(h) {
             st: M.st,
             goal: M.goal,
             winner: M.winner,
+            winTeam: M.winTeam,
             count: M.st === "count" ? left(M.countUntil) : 0,
             p: M.p.map((p) => ({ hp: p.hp, k: p.k, d: p.d, dead: p.deadUntil ? left(p.deadUntil) : 0, shield: left(p.shieldUntil), gone: p.gone ? 1 : 0 })),
         };
@@ -365,6 +395,7 @@ export function makeNet(h) {
     const cleanPlayers = (list) => (Array.isArray(list) ? list.slice(0, MAX_PLAYERS) : []).map((p, i) => ({
         name: cleanName(p && p.name, i),
         look: cleanLook(p && p.look),
+        team: p && p.team ? 1 : 0,
     }));
 
     function onHostMsg(m) {
@@ -377,8 +408,8 @@ export function makeNet(h) {
         } else if (m.t === "deny") {
             fail(String(m.why || "The host declined."));
         } else if (m.t === "start") {
-            const st = cleanSettings({ goal: m.goal, weapons: m.weapons });
-            h.onStart({ players: cleanPlayers(m.players), goal: st.goal, weapons: st.weapons, you: m.you | 0 });
+            const st = cleanSettings({ goal: m.goal, weapons: m.weapons, mode: m.mode, ammo: m.ammo });
+            h.onStart({ players: cleanPlayers(m.players), ...st, you: m.you | 0 });
         } else if (m.t === "state" && m.s) {
             h.onState(m.s);
         } else if (m.t === "ev" && m.ev) {
@@ -406,6 +437,8 @@ export function makeNet(h) {
         rematch: startMatch,
         setSettings,
         toRoom,
+        setTeam,
+        balanceTeams,
         get settings() { return settings; },
         sendHit,
         leave: cleanup,
