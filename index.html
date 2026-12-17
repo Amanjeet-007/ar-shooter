@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#0b0d10">
+    <title>Strike Zone AR</title>
+    <link rel="stylesheet" href="style.css?v=1">
+</head>
+<body>
+    <!-- Game screen -->
+    <div id="stage">
+        <video id="cam" playsinline muted autoplay></video>
+        <img id="still" alt="" hidden>
+        <canvas id="fx"></canvas>
+
+        <div id="crosshair"><i></i><i></i><i></i><i></i><b></b></div>
+        <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
+
+        <div id="gunwrap">
+            <div id="muzzle"></div>
+            <svg id="gun" viewBox="0 0 200 240" aria-hidden="true">
+                <defs>
+                    <linearGradient id="slide" x1="0" x2="0" y1="0" y2="1">
+                        <stop offset="0" stop-color="#3b414a" />
+                        <stop offset="1" stop-color="#1d2127" />
+                    </linearGradient>
+                </defs>
+                <polygon points="72,46 128,46 142,132 58,132" fill="url(#slide)" />
+                <rect x="96" y="20" width="8" height="28" rx="2" fill="#15181d" />
+                <circle cx="100" cy="27" r="2.6" fill="#ffd23f" />
+                <rect x="74" y="34" width="20" height="16" rx="2" fill="#15181d" />
+                <rect x="106" y="34" width="20" height="16" rx="2" fill="#15181d" />
+                <circle cx="84" cy="42" r="2.2" fill="#ffd23f" />
+                <circle cx="116" cy="42" r="2.2" fill="#ffd23f" />
+                <rect x="84" y="62" width="32" height="5" rx="2" fill="#4a515c" />
+                <polygon points="58,130 142,130 156,240 44,240" fill="#16191e" />
+                <path d="M66 150 H134 M64 166 H136 M62 182 H138 M60 198 H140" stroke="#262b33" stroke-width="4" />
+            </svg>
+        </div>
+
+        <header id="top">
+            <div class="pill" id="who"><span id="pname">PLAYER</span><b id="score">0</b></div>
+            <div id="feed"></div>
+            <div class="row">
+                <div class="pill stats">
+                    <span>K <b id="kills">0</b></span>
+                    <span>ACC <b id="acc">0%</b></span>
+                    <span>HS <b id="hs">0%</b></span>
+                </div>
+                <button id="photosBtn" class="icon" title="Kill photos">📸 <b id="photoCount">0</b></button>
+                <button id="skelBtn" class="icon" title="Show skeleton (K)">🦴</button>
+                <button id="exitBtn" class="icon" title="Exit">✕</button>
+            </div>
+        </header>
+
+        <div id="status"></div>
+
+        <footer id="bottom">
+            <div class="weapon">
+                <div class="wname" id="wname">PISTOL</div>
+                <div class="ammo"><b id="ammo">12</b><span>/ <span id="mag">12</span></span></div>
+                <button id="reloadBtn">RELOAD</button>
+            </div>
+            <button id="fireBtn">FIRE</button>
+        </footer>
+    </div>
+
+    <!-- Start menu -->
+    <section id="menu" class="panel">
+        <div class="card">
+            <h1>STRIKE ZONE <span>AR</span></h1>
+            <p class="sub">Training mode · v0.1</p>
+
+            <label class="field">
+                <span>Your name</span>
+                <input id="nameInput" maxlength="16" placeholder="Player" autocomplete="nickname">
+            </label>
+
+            <button id="startBtn" class="big">START (CAMERA)</button>
+            <label class="alt">
+                or test with a video / photo
+                <input id="fileInput" type="file" accept="video/*,image/*" hidden>
+            </label>
+
+            <p id="menuMsg" class="msg"></p>
+
+            <ul class="how">
+                <li>Point the crosshair at a person and tap anywhere (or <b>FIRE</b>) to shoot.</li>
+                <li>Head <b>100</b> · Body <b>25</b> · Arms/legs <b>15</b>. A target respawns after 4 s.</li>
+                <li>Keyboard: <b>Space</b> fire · <b>R</b> reload · <b>K</b> skeleton.</li>
+            </ul>
+            <p class="safety">⚠ Play only with friends who agreed to play, in a safe open space. Never near roads.</p>
+        </div>
+    </section>
+
+    <!-- Kill photo gallery -->
+    <section id="gallery" class="panel" hidden>
+        <div class="card wide">
+            <div class="ghead">
+                <h2>Kill photos</h2>
+                <button id="closeGallery" class="icon">✕</button>
+            </div>
+            <p class="sub">Tap a photo to save it.</p>
+            <div id="photos"></div>
+        </div>
+    </section>
+
+    <script src="hit.js?v=1"></script>
+    <script type="module" src="game.js?v=1"></script>
+</body>
+</html>
