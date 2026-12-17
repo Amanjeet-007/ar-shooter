@@ -1,22 +1,23 @@
 /* =========================================================
-   Strike Zone AR, v0.1 (solo training)
+   Strike Zone AR, v0.2 (training + online 1v1)
    - Back camera fills the screen; a pose model finds people.
    - The crosshair is the screen centre (= the frame centre, since
      the video is "object-fit: cover" and centred).
-   - Fire -> hit.js decides head / body / limb -> damage.
-   - Each person seen gets a temporary "TARGET n" tag with health.
+   - Fire -> hit.js decides head / body / limb.
+     Training: damage is applied here to "TARGET n" dummies.
+     Online:   the hit goes to the host (net.js), which owns health,
+               kills and respawns; both phones draw its state.
    ========================================================= */
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+import { makeNet, cleanCode, CODE_LEN, DMG, MAX_HP } from "./net.js?v=2";
 
 const Hit = window.Hit;
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
 
-const WEAPON = { name: "PISTOL", mag: 12, fireDelay: 220, damage: 25, reloadMs: 1400 };
-const MULT = { head: 4, body: 1, limb: 0.6 };
-const MAX_HP = 100;
-const RESPAWN_MS = 4000;
-const LOST_MS = 1500;        // forget a target not seen for this long
+const WEAPON = { name: "PISTOL", mag: 12, fireDelay: 220, reloadMs: 1400 };
+const TRAIN_RESPAWN_MS = 4000;
+const LOST_MS = 1500;        // forget a person not seen for this long
 const FRESH_MS = 450;        // poses older than this don't count for a shot
 const MAX_PHOTOS = 20;
 const BONES = [[11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [11, 23], [12, 24], [23, 24],
@@ -30,13 +31,15 @@ const ctx = canvas.getContext("2d");
 const gunwrap = $("gunwrap");
 
 const S = {
+    mode: "training",        // "training" | "online"
     running: false,
     model: null,
+    modelLoading: null,
     cpu: false,
     src: null,
     stream: null,
     poses: [],
-    links: [],               // links[i] = target object of poses[i]
+    links: [],               // links[i] = tracked person of poses[i]
     posesAt: 0,
     lastFrame: -1,
     targets: [],
@@ -52,6 +55,12 @@ const S = {
     name: "",
     wake: null,
 };
+
+// Online match as last told by the host (times converted to this phone's clock)
+const O = { names: [], you: 0, goal: 5, st: "", winner: -1, countUntil: 0, p: [] };
+const meP = () => O.p[O.you];
+const oppP = () => O.p[1 - O.you];
+const oppName = () => O.names[1 - O.you] || "OPPONENT";
 
 const buzz = (p) => { try { navigator.vibrate?.(p); } catch { /* not supported */ } };
 
@@ -115,6 +124,10 @@ const Sound = (() => {
         hit() { tone("sine", 1300, 0, 0.06, 0.35); },
         head() { tone("sine", 1900, 0, 0.25, 0.4); tone("sine", 2850, 0, 0.2, 0.2); },
         kill() { tone("sawtooth", 230, 70, 0.35, 0.25, 0.05); },
+        hurt() { burst(0.12, 0.5, 900); tone("sine", 90, 50, 0.2, 0.6); },
+        dead() { tone("sawtooth", 160, 40, 0.8, 0.3); },
+        beep(hi) { tone("sine", hi ? 1320 : 660, 0, hi ? 0.35 : 0.15, 0.3); },
+        shield() { tone("triangle", 2400, 1800, 0.12, 0.2); },
     };
 })();
 
@@ -131,15 +144,18 @@ function useSource(el) {
     still.hidden = el !== still;
 }
 
-function stopStream() {
+function stopSource() {
     S.stream?.getTracks().forEach((t) => t.stop());
     S.stream = null;
+    video.pause();
+    S.src = null;
 }
 
+const sourceAlive = () =>
+    (S.src === video && (S.stream ? S.stream.active : !!video.src)) || (S.src === still && still.naturalWidth > 0);
+
 async function startCamera() {
-    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-        throw new Error("insecure");
-    }
+    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error("insecure");
     const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
@@ -152,7 +168,7 @@ async function startCamera() {
 }
 
 async function startVideoURL(url, remote) {
-    stopStream();
+    stopSource();
     video.srcObject = null;
     if (remote) video.crossOrigin = "anonymous"; else video.removeAttribute("crossorigin");
     video.src = url;
@@ -163,11 +179,37 @@ async function startVideoURL(url, remote) {
 }
 
 async function startImageURL(url, remote) {
-    stopStream();
+    stopSource();
     if (remote) still.crossOrigin = "anonymous"; else still.removeAttribute("crossorigin");
     still.src = url;
     await still.decode();
     useSource(still);
+}
+
+// Testing helper: ?src=<image or video URL> plays a remote file instead of the camera
+const testSrc = new URLSearchParams(location.search).get("src");
+function startTestSource() {
+    const isImage = /\.(jpe?g|png|webp|gif)(\?|$)/i.test(testSrc);
+    return isImage ? startImageURL(testSrc, true) : startVideoURL(testSrc, true);
+}
+
+function cameraError(e) {
+    if (e.message === "insecure") return "Camera needs HTTPS (or localhost). Open the game from an https:// link.";
+    if (e.name === "NotAllowedError") return "Camera permission was blocked. Allow the camera for this site and try again.";
+    if (e.name === "NotFoundError" || e.name === "OverconstrainedError") return "No camera found on this device.";
+    return `Could not start the camera (${e.name || e.message}).`;
+}
+
+// Camera (or test file) ready? Asks for permission if needed. Returns an error text or "".
+async function prepareSource() {
+    if (sourceAlive()) return "";
+    try {
+        if (testSrc) await startTestSource(); else await startCamera();
+        return "";
+    } catch (e) {
+        console.error(e);
+        return testSrc ? `Could not open the test file (${e.name || e.message}).` : cameraError(e);
+    }
 }
 
 /* ---------------- Pose model ---------------- */
@@ -183,18 +225,23 @@ async function makeModel(delegate) {
     });
 }
 
-async function loadModel() {
-    if (S.model) return;
-    status("Loading AI model…");
-    try {
-        S.model = await makeModel("GPU");
-    } catch (e) {
-        console.warn("GPU model failed, using CPU", e);
-        S.cpu = true;
-        S.model = await makeModel("CPU");
+function loadModel() {
+    if (S.model) return Promise.resolve();
+    if (!S.modelLoading) {
+        S.modelLoading = (async () => {
+            try {
+                S.model = await makeModel("GPU");
+            } catch (e) {
+                console.warn("GPU model failed, using CPU", e);
+                S.cpu = true;
+                S.model = await makeModel("CPU");
+            }
+        })().catch((e) => {
+            S.modelLoading = null;
+            throw e;
+        });
     }
-    status("");
-    feed("READY · AIM AT A PERSON", true);
+    return S.modelLoading;
 }
 
 async function modelFailed(e) {
@@ -208,7 +255,7 @@ async function modelFailed(e) {
     try { S.model = await makeModel("CPU"); status(""); } catch (err) { console.error(err); status("AI model could not start"); }
 }
 
-/* ---------------- Targets (follow people between frames) ---------------- */
+/* ---------------- People tracking (same person from frame to frame) ---------------- */
 function track(now, w, h) {
     const used = new Set();
     S.links = S.poses.map((lm) => {
@@ -238,6 +285,15 @@ function track(now, w, h) {
 
 const label = (t) => `TARGET ${t.id}`;
 
+// Online: the person under the crosshair, else the biggest one in view, is the opponent
+function onlinePerson() {
+    const aimed = S.aim && S.links[S.aim.index];
+    if (aimed) return aimed;
+    let best = null;
+    for (const t of S.targets) if (t.visible && (!best || t.s > best.s)) best = t;
+    return best;
+}
+
 /* ---------------- Main loop ---------------- */
 function frame() {
     if (!S.running) return;
@@ -262,16 +318,25 @@ function frame() {
     }
 
     S.aim = w && now - S.posesAt < FRESH_MS ? Hit.pick(S.poses, w / 2, h / 2, w, h) : null;
-    const target = S.aim && S.links[S.aim.index];
-    $("crosshair").classList.toggle("on", !!target && !target.deadUntil);
+    const t = S.aim && S.links[S.aim.index];
+    const alive = S.mode === "online" ? oppP() && !oppP().deadUntil : t && !t.deadUntil;
+    $("crosshair").classList.toggle("on", !!t && !!alive);
+    if (S.mode === "online") onlineFrame(now);
     draw(now, w, h);
 }
 
 /* ---------------- Shooting ---------------- */
+function canShoot() {
+    if (!S.running || S.reloading) return false;
+    if (S.mode !== "online") return true;
+    const me = meP();
+    return O.st === "play" && !!me && !me.deadUntil;
+}
+
 function fire() {
-    if (!S.running) return;
+    if (!canShoot()) return;
     const now = performance.now();
-    if (S.reloading || now - S.lastShot < WEAPON.fireDelay) return;
+    if (now - S.lastShot < WEAPON.fireDelay) return;
     if (S.ammo <= 0) { Sound.empty(); reload(); return; }
 
     S.lastShot = now;
@@ -283,22 +348,20 @@ function fire() {
     replay($("muzzle"), "on");
     replay($("crosshair"), "fire", 120);
 
-    const target = S.aim && now - S.posesAt < FRESH_MS ? S.links[S.aim.index] : null;
-    if (target && !target.deadUntil) applyHit(target, S.aim.part, now);
+    const aim = S.aim && now - S.posesAt < FRESH_MS ? S.aim : null;
+    const target = aim ? S.links[aim.index] : null;
+    if (target) {
+        if (S.mode === "online") onlineShot(aim.part, now);
+        else if (!target.deadUntil) trainingHit(target, aim.part, now);
+    }
 
     hud();
     if (S.ammo === 0) setTimeout(reload, 300);
 }
 
-function applyHit(t, part, now) {
+// Hit marker, sound, vibration and the floating number
+function hitFx(part, dmg, killed, now) {
     const head = part === "head";
-    const dmg = Math.round(WEAPON.damage * MULT[part]);
-    t.hp = Math.max(0, t.hp - dmg);
-    S.stats.hits++;
-    S.stats.score += 10;
-    if (head) S.stats.heads++;
-
-    const killed = t.hp <= 0;
     const marker = $("hitmarker");
     marker.classList.toggle("head", head && !killed);
     marker.classList.toggle("kill", killed);
@@ -312,16 +375,41 @@ function applyHit(t, part, now) {
         x: innerWidth / 2 + (Math.random() * 50 - 25),
         y: innerHeight / 2 - 28,
     });
+}
 
+function trainingHit(t, part, now) {
+    const head = part === "head";
+    const dmg = DMG[part];
+    t.hp = Math.max(0, t.hp - dmg);
+    S.stats.hits++;
+    S.stats.score += 10;
+    if (head) S.stats.heads++;
+    const killed = t.hp <= 0;
+    hitFx(part, dmg, killed, now);
     if (killed) {
-        t.deadUntil = now + RESPAWN_MS;
+        t.deadUntil = now + TRAIN_RESPAWN_MS;
         S.stats.kills++;
         S.stats.score += 100 + (head ? 50 : 0);
         Sound.kill();
         setTimeout(() => buzz([60, 40, 140]), 60);
         feed(`ELIMINATED ${label(t)}${head ? " · HEADSHOT" : ""}`);
-        snapPhoto(t, head);
+        snapPhoto(label(t), head);
     }
+}
+
+// Online: show the hit straight away, the host confirms damage and kills
+function onlineShot(part, now) {
+    const opp = oppP();
+    if (!opp || opp.deadUntil) return;
+    if (opp.shieldUntil > now) {
+        Sound.shield();
+        S.floats.push({ text: "SHIELD", head: false, born: now, x: innerWidth / 2, y: innerHeight / 2 - 28 });
+        return;
+    }
+    S.stats.hits++;
+    if (part === "head") S.stats.heads++;
+    hitFx(part, DMG[part], false, now);
+    net.sendHit(part);
 }
 
 function reload() {
@@ -346,6 +434,104 @@ function replay(el, cls, ms) {
     if (ms) setTimeout(() => el.classList.remove(cls), ms);
 }
 
+/* ---------------- Online: what the host tells us ---------------- */
+function applyState(s) {
+    const now = performance.now();
+    O.st = s.st;
+    O.goal = s.goal || O.goal;
+    O.winner = s.winner;
+    O.countUntil = s.st === "count" ? now + (s.count || 0) : 0;
+    O.p = (s.p || []).slice(0, 2).map((p) => ({
+        hp: p.hp,
+        k: p.k,
+        d: p.d,
+        deadUntil: p.dead ? now + p.dead : 0,
+        shieldUntil: p.shield ? now + p.shield : 0,
+    }));
+    if (!S.running) return;
+    hud();
+    if (O.st === "over") showResult(); else $("result").hidden = true;
+}
+
+function onEvent(ev) {
+    if (!S.running) return;
+    const now = performance.now();
+    const by = O.names[ev.by] || "?";
+    const to = O.names[ev.to] || "?";
+    if (ev.k === "hit" && ev.to === O.you) {
+        replay($("hurt"), "on");
+        Sound.hurt();
+        buzz(ev.part === "head" ? [120, 40, 120] : 90);
+    } else if (ev.k === "kill") {
+        const head = ev.part === "head";
+        feed(`${by} ➜ ${to}${head ? " · HEADSHOT" : ""}`, ev.by === O.you ? "" : "bad");
+        if (ev.by === O.you) {
+            S.stats.kills++;
+            const marker = $("hitmarker");
+            marker.classList.remove("head");
+            marker.classList.add("kill");
+            replay(marker, "show");
+            Sound.kill();
+            setTimeout(() => buzz([60, 40, 140]), 60);
+            snapPhoto(to, head);
+        } else if (ev.to === O.you) {
+            Sound.dead();
+            $("deathBy").textContent = `by ${by}${head ? " · HEADSHOT" : ""}`;
+        }
+    } else if (ev.k === "respawn" && ev.who === O.you) {
+        feed("RESPAWNED · SHIELD 1.5s", "info");
+        S.ammo = WEAPON.mag;
+        hud();
+    } else if (ev.k === "go") {
+        showCountdown("FIGHT!", true);
+        Sound.beep(true);
+        setTimeout(() => showCountdown(""), 900);
+    } else if (ev.k === "shield" && ev.by === O.you) {
+        S.floats.push({ text: "SHIELD", head: false, born: now, x: innerWidth / 2, y: innerHeight / 2 - 28 });
+    }
+}
+
+let lastBeep = 0;
+function onlineFrame(now) {
+    // 3-2-1 before the match
+    if (O.st === "count" && O.countUntil) {
+        const n = Math.ceil((O.countUntil - now) / 1000);
+        if (n > 0) {
+            showCountdown(String(n));
+            if (n !== lastBeep) { lastBeep = n; Sound.beep(false); }
+        }
+    } else lastBeep = 0;
+
+    // Death screen while waiting to respawn
+    const me = meP();
+    const dead = O.st === "play" && me && me.deadUntil > now;
+    $("death").hidden = !dead;
+    if (dead) $("deathCount").textContent = Math.max(1, Math.ceil((me.deadUntil - now) / 1000));
+}
+
+function showCountdown(text, go = false) {
+    const el = $("countdown");
+    el.textContent = text;
+    el.hidden = !text;
+    el.classList.toggle("go", go);
+}
+
+function showResult() {
+    const won = O.winner === O.you;
+    const r = $("result");
+    r.classList.toggle("win", won);
+    r.classList.toggle("lose", !won);
+    $("resTitle").textContent = won ? "VICTORY" : "DEFEAT";
+    const me = meP() || { k: 0 };
+    const opp = oppP() || { k: 0 };
+    $("resScore").textContent = `${O.names[O.you]} ${me.k} – ${opp.k} ${oppName()}`;
+    const isHost = net.role === "host";
+    $("againBtn").hidden = !isHost;
+    $("resWait").hidden = isHost;
+    $("death").hidden = true;
+    r.hidden = false;
+}
+
 /* ---------------- Drawing ---------------- */
 function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -365,14 +551,21 @@ function draw(now, w, h) {
     ctx.clearRect(0, 0, innerWidth, innerHeight);
     if (!w || !h) return;
     const v = viewOf(w, h);
+    const opponent = S.mode === "online" ? onlinePerson() : null;
 
     for (const t of S.targets) {
         if (!t.visible) continue;
         if (S.skeleton) drawSkeleton(t.lm, v, w, h);
+        if (S.mode === "online" && t !== opponent) continue;
         const tag = Hit.tagPoint(t.lm, w, h);
         if (!tag) continue;
         const p = toScreen(v, tag.x, tag.y);
-        drawTag(p.x, p.y, t, now);
+        if (S.mode === "online") {
+            const o = oppP();
+            if (o) drawTag(p.x, p.y, oppName().toUpperCase(), o.hp, o.deadUntil, o.shieldUntil > now, now);
+        } else {
+            drawTag(p.x, p.y, label(t), t.hp, t.deadUntil, false, now);
+        }
     }
 
     S.floats = S.floats.filter((f) => now - f.born < 800);
@@ -391,25 +584,25 @@ function draw(now, w, h) {
     ctx.globalAlpha = 1;
 }
 
-function drawTag(x, y, t, now) {
+function drawTag(x, y, name, hp, deadUntil, shield, now) {
     const W = 112;
     x = Math.max(W / 2 + 6, Math.min(innerWidth - W / 2 - 6, x));
-    y = Math.max(48, Math.min(innerHeight - 60, y));
-    const dead = t.deadUntil > 0;
+    y = Math.max(70, Math.min(innerHeight - 60, y));
+    const dead = deadUntil > now;
 
     ctx.textAlign = "center";
     ctx.font = "800 13px system-ui, sans-serif";
     ctx.lineWidth = 3;
     ctx.strokeStyle = "rgba(0,0,0,0.75)";
-    ctx.fillStyle = dead ? "#ff6b6b" : "#ffffff";
-    const name = dead ? `ELIMINATED · ${Math.ceil((t.deadUntil - now) / 1000)}` : label(t);
-    ctx.strokeText(name, x, y - 8);
-    ctx.fillText(name, x, y - 8);
+    ctx.fillStyle = dead ? "#ff6b6b" : shield ? "#7dd3fc" : "#ffffff";
+    const text = dead ? `ELIMINATED · ${Math.ceil((deadUntil - now) / 1000)}` : shield ? `🛡 ${name}` : name;
+    ctx.strokeText(text, x, y - 8);
+    ctx.fillText(text, x, y - 8);
 
     if (dead) return;
     ctx.fillStyle = "rgba(0,0,0,0.6)";
     ctx.fillRect(x - W / 2, y - 2, W, 8);
-    const f = t.hp / MAX_HP;
+    const f = hp / MAX_HP;
     ctx.fillStyle = f > 0.5 ? "#4ade80" : f > 0.25 ? "#ffd23f" : "#ff3b3b";
     ctx.fillRect(x - W / 2 + 1, y - 1, (W - 2) * f, 6);
 }
@@ -430,7 +623,7 @@ function drawSkeleton(lm, v, w, h) {
 }
 
 /* ---------------- Kill photos ---------------- */
-function snapPhoto(t, head) {
+function snapPhoto(victim, head) {
     const [w, h] = srcSize();
     if (!w || !h) return;
     const W = 720;
@@ -468,14 +661,14 @@ function snapPhoto(t, head) {
     g.font = "900 44px system-ui, sans-serif";
     g.fillText("ELIMINATED", 28, H - 78);
     g.font = "700 22px system-ui, sans-serif";
-    g.fillText(`${label(t)}${head ? " · HEADSHOT" : ""}`, 28, H - 46);
+    g.fillText(`${String(victim).toUpperCase()}${head ? " · HEADSHOT" : ""}`, 28, H - 46);
     g.globalAlpha = 0.8;
     g.fillText(`by ${S.name} · ${time} · STRIKE ZONE AR`, 28, H - 18);
     g.globalAlpha = 1;
 
     let url;
     try { url = c.toDataURL("image/jpeg", 0.82); } catch { return; }   // remote source without CORS
-    S.photos.unshift({ url, n: S.stats.kills });
+    S.photos.unshift({ url, n: S.photos.length + 1 });
     S.photos.length = Math.min(S.photos.length, MAX_PHOTOS);
     $("photoCount").textContent = S.photos.length;
     replay($("photosBtn"), "active", 1500);
@@ -504,11 +697,25 @@ function openGallery() {
 
 /* ---------------- HUD ---------------- */
 function hud() {
-    const st = S.stats;
     $("ammo").textContent = S.ammo;
     $("ammo").parentElement.classList.toggle("low", S.ammo <= 3);
     $("reloadBtn").textContent = S.reloading ? "RELOADING…" : "RELOAD";
     $("reloadBtn").classList.toggle("busy", S.reloading);
+
+    if (S.mode === "online") {
+        const me = meP() || { hp: MAX_HP, k: 0 };
+        const opp = oppP() || { k: 0 };
+        $("sbMe").textContent = (O.names[O.you] || "YOU").toUpperCase();
+        $("sbOpp").textContent = oppName().toUpperCase();
+        $("sbScore").textContent = `${me.k} – ${opp.k}`;
+        $("scorebar").title = `First to ${O.goal}`;
+        const f = me.hp / MAX_HP;
+        $("hpFill").style.width = `${f * 100}%`;
+        $("hpFill").style.background = f > 0.5 ? "#4ade80" : f > 0.25 ? "#ffd23f" : "#ff3b3b";
+        $("hpText").textContent = me.hp;
+        return;
+    }
+    const st = S.stats;
     $("score").textContent = st.score;
     $("kills").textContent = st.kills;
     $("acc").textContent = st.shots ? `${Math.round((st.hits / st.shots) * 100)}%` : "0%";
@@ -517,90 +724,230 @@ function hud() {
 
 function status(text) { $("status").textContent = text; }
 
-function feed(text, info = false) {
+function feed(text, kind = "") {
     const box = $("feed");
     const d = document.createElement("div");
     d.textContent = text;
-    if (info) d.className = "info";
+    if (kind) d.className = kind;
     box.prepend(d);
     while (box.children.length > 3) box.lastChild.remove();
     setTimeout(() => d.remove(), 3200);
 }
 
-/* ---------------- Start / stop ---------------- */
+/* ---------------- Screens ---------------- */
+function showPanel(id) {
+    for (const p of ["menu", "room"]) $(p).hidden = p !== id;
+}
 function menuMsg(text) { $("menuMsg").textContent = text; }
-
-function cameraError(e) {
-    if (e.message === "insecure") return "Camera needs HTTPS (or localhost). Open the game from an https:// link.";
-    if (e.name === "NotAllowedError") return "Camera permission was blocked. Allow the camera for this site and try again.";
-    if (e.name === "NotFoundError" || e.name === "OverconstrainedError") return "No camera found on this device.";
-    return `Could not start the camera (${e.name || e.message}).`;
+function roomMsg(text) { $("roomMsg").textContent = text; }
+function setMenuBusy(busy, text = "") {
+    for (const b of ["createBtn", "joinBtn", "trainBtn"]) $(b).disabled = busy;
+    if (busy) menuMsg(text);
 }
 
-async function begin(startSource, isCamera = false) {
+function readName() {
     S.name = ($("nameInput").value.trim() || "Player").slice(0, 16);
     localStorage.setItem("sz-name", S.name);
-    Sound.init();
-    menuMsg("");
-    $("startBtn").disabled = true;
-    try {
-        await startSource();
-    } catch (e) {
-        console.error(e);
-        menuMsg(isCamera ? cameraError(e) : `Could not open that file (${e.name || e.message}).`);
-        $("startBtn").disabled = false;
-        return;
-    }
-    $("startBtn").disabled = false;
+    return S.name;
+}
 
+async function enterStage(mode) {
+    S.mode = mode;
     Object.assign(S, {
-        running: true, targets: [], links: [], poses: [], nextId: 1, ammo: WEAPON.mag,
+        running: true, targets: [], links: [], poses: [], nextId: 1, ammo: WEAPON.mag, aim: null,
         reloading: false, floats: [], stats: { shots: 0, hits: 0, heads: 0, kills: 0, score: 0 },
     });
+    gunwrap.classList.remove("reloading");
+    const online = mode === "online";
+    document.body.classList.add("playing");
+    document.body.classList.toggle("online", online);
+    $("scorebar").hidden = !online;
+    $("hpbox").hidden = !online;
+    $("result").hidden = true;
+    $("death").hidden = true;
+    showCountdown("");
     $("pname").textContent = S.name.toUpperCase();
     $("wname").textContent = WEAPON.name;
     $("mag").textContent = WEAPON.mag;
-    document.body.classList.add("playing");
     resize();
     hud();
     try { S.wake = await navigator.wakeLock?.request("screen"); } catch { /* optional */ }
     requestAnimationFrame(frame);
-    loadModel().catch((e) => {
-        console.error(e);
-        status("AI model could not load. Check your internet and reload.");
-    });
+    if (!S.model) {
+        status("Loading AI model…");
+        loadModel()
+            .then(() => { status(""); if (!online) feed("READY · AIM AT A PERSON", "info"); })
+            .catch((e) => { console.error(e); status("AI model could not load. Check your internet and reload."); });
+    }
 }
 
-function end() {
+function leaveStage() {
     S.running = false;
-    stopStream();
-    video.pause();
     S.wake?.release?.();
     S.wake = null;
-    document.body.classList.remove("playing");
+    document.body.classList.remove("playing", "online");
+    $("result").hidden = true;
+    $("death").hidden = true;
+}
+
+function backToMenu(text = "") {
+    leaveStage();
+    stopSource();
+    showPanel("menu");
+    setMenuBusy(false);
+    menuMsg(text);
+}
+
+/* ---------------- Online room ---------------- */
+const net = makeNet({
+    onRoom(r) {
+        O.names = r.names;
+        O.you = r.you;
+        setMenuBusy(false);
+        menuMsg("");
+        if (S.running) return;          // match screen stays; roster shows again after leaving it
+        renderRoom(r);
+        showPanel("room");
+    },
+    onError(text) { backToMenu(text); },
+    onStart(info) {
+        O.names = info.names;
+        O.you = info.you;
+        O.goal = info.goal;
+        O.p = [];
+        showPanel(null);
+        roomMsg("");
+        enterStage("online");
+    },
+    onState: applyState,
+    onEvent,
+    onLeft(text, backToRoom) {
+        if (backToRoom) {
+            leaveStage();
+            showPanel("room");
+            roomMsg(text);
+        } else {
+            backToMenu(text);
+        }
+    },
+});
+
+let goal = 5;
+
+function renderRoom(r) {
+    $("roomCode").textContent = r.code;
+    const list = $("roster");
+    list.innerHTML = "";
+    for (let i = 0; i < 2; i++) {
+        const li = document.createElement("li");
+        const name = r.names[i];
+        if (name) {
+            const span = document.createElement("span");
+            span.textContent = name;
+            const tag = document.createElement("small");
+            tag.textContent = [i === 0 ? "HOST" : "", i === r.you ? "YOU" : ""].filter(Boolean).join(" · ");
+            li.append(span, tag);
+        } else {
+            li.className = "empty";
+            li.textContent = "Waiting for opponent…";
+        }
+        list.append(li);
+    }
+    const isHost = r.role === "host";
+    const full = r.names.length >= 2;
+    $("hostOpts").hidden = !isHost;
+    $("startMatchBtn").hidden = !isHost;
+    $("startMatchBtn").disabled = !full;
+    $("startMatchBtn").textContent = full ? "START MATCH" : "WAITING FOR OPPONENT…";
+    $("roomWait").hidden = isHost;
+    $("shareBtn").hidden = !isHost;
+}
+
+async function createRoom() {
+    readName();
+    Sound.init();
+    setMenuBusy(true, "Starting camera…");
+    const err = await prepareSource();
+    if (err) { setMenuBusy(false); return menuMsg(err); }
+    loadModel().catch(() => { /* shown when the match starts */ });
+    menuMsg("Creating room…");
+    net.host(S.name);
+}
+
+async function joinRoom() {
+    const code = cleanCode($("codeInput").value);
+    if (code.length !== CODE_LEN) return menuMsg(`Enter the ${CODE_LEN}-letter room code.`);
+    readName();
+    Sound.init();
+    setMenuBusy(true, "Starting camera…");
+    const err = await prepareSource();
+    if (err) { setMenuBusy(false); return menuMsg(err); }
+    loadModel().catch(() => { /* shown when the match starts */ });
+    menuMsg(`Joining room ${code}…`);
+    net.join(code, S.name);
+}
+
+async function startTraining(startSource) {
+    readName();
+    Sound.init();
+    setMenuBusy(true, "Starting camera…");
+    let err = "";
+    if (startSource) {
+        try { await startSource(); } catch (e) { err = `Could not open that file (${e.name || e.message}).`; }
+    } else {
+        err = await prepareSource();
+    }
+    setMenuBusy(false);
+    if (err) return menuMsg(err);
+    menuMsg("");
+    showPanel(null);
+    enterStage("training");
+}
+
+async function share(btn) {
+    const url = net.inviteURL();
+    const text = `Play Strike Zone AR with me! Room code: ${net.code}`;
+    if (navigator.share) {
+        try { await navigator.share({ title: "Strike Zone AR", text, url }); return; } catch { /* cancelled -> copy */ }
+    }
+    let ok = false;
+    try { await navigator.clipboard.writeText(url); ok = true; } catch { /* no clipboard */ }
+    btn.textContent = ok ? "Link copied!" : url;
+    setTimeout(() => { btn.textContent = "Share invite link"; }, 2000);
 }
 
 /* ---------------- Input ---------------- */
-// Testing helper: ?src=<image or video URL> plays a remote file instead of the camera
-const testSrc = new URLSearchParams(location.search).get("src");
-if (testSrc) $("startBtn").textContent = "START (TEST FILE)";
-
-$("startBtn").addEventListener("click", () => {
-    if (!testSrc) return begin(startCamera, true);
-    const isImage = /\.(jpe?g|png|webp|gif)(\?|$)/i.test(testSrc);
-    begin(() => (isImage ? startImageURL(testSrc, true) : startVideoURL(testSrc, true)));
+$("createBtn").addEventListener("click", createRoom);
+$("joinBtn").addEventListener("click", joinRoom);
+$("codeInput").addEventListener("input", (e) => {
+    const v = cleanCode(e.target.value);
+    if (v !== e.target.value) e.target.value = v;
 });
+$("codeInput").addEventListener("keydown", (e) => { if (e.key === "Enter") joinRoom(); });
+$("trainBtn").addEventListener("click", () => startTraining());
 
 $("fileInput").addEventListener("change", (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
     const url = URL.createObjectURL(file);
-    begin(() => (file.type.startsWith("image/") ? startImageURL(url, false) : startVideoURL(url, false)));
+    startTraining(() => (file.type.startsWith("image/") ? startImageURL(url, false) : startVideoURL(url, false)));
 });
 
+$("goalSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-goal]");
+    if (!b) return;
+    goal = Number(b.dataset.goal);
+    for (const x of $("goalSeg").children) x.classList.toggle("on", x === b);
+});
+$("startMatchBtn").addEventListener("click", () => { Sound.init(); net.startMatch(goal); });
+$("shareBtn").addEventListener("click", (e) => share(e.currentTarget));
+$("leaveRoomBtn").addEventListener("click", () => { net.leave(); backToMenu(); });
+$("againBtn").addEventListener("click", () => net.rematch(goal));
+$("resLeave").addEventListener("click", () => { net.leave(); backToMenu(); });
+
 $("stage").addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button, a, input, label")) return;
+    if (e.target.closest("button, a, input, label, .overlay")) return;
     e.preventDefault();
     fire();
 });
@@ -610,7 +957,10 @@ $("skelBtn").addEventListener("click", () => {
     S.skeleton = !S.skeleton;
     $("skelBtn").classList.toggle("active", S.skeleton);
 });
-$("exitBtn").addEventListener("click", end);
+$("exitBtn").addEventListener("click", () => {
+    if (S.mode === "online") net.leave();
+    backToMenu();
+});
 $("photosBtn").addEventListener("click", openGallery);
 $("closeGallery").addEventListener("click", () => { $("gallery").hidden = true; });
 
@@ -634,5 +984,13 @@ document.addEventListener("visibilitychange", async () => {
 
 $("nameInput").value = localStorage.getItem("sz-name") || "";
 
-// Expose state for debugging in the console
-window.SZ = { S, fire, reload };
+// Invite link (?room=CODE): code filled in, ready to join
+const fromLink = cleanCode(new URLSearchParams(location.search).get("room"));
+if (fromLink.length === CODE_LEN) {
+    $("codeInput").value = fromLink;
+    menuMsg("Enter your name and tap JOIN.");
+}
+if (testSrc) $("trainBtn").textContent = "TRAINING (TEST FILE)";
+
+// Exposed for debugging in the console
+window.SZ = { S, O, net, fire, reload };

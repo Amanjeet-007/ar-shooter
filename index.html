@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#0b0d10">
     <title>Strike Zone AR</title>
-    <link rel="stylesheet" href="style.css?v=1">
+    <link rel="stylesheet" href="style.css?v=2">
 </head>
 <body>
     <!-- Game screen -->
@@ -13,6 +13,7 @@
         <video id="cam" playsinline muted autoplay></video>
         <img id="still" alt="" hidden>
         <canvas id="fx"></canvas>
+        <div id="hurt"></div>
 
         <div id="crosshair"><i></i><i></i><i></i><i></i><b></b></div>
         <div id="hitmarker"><i></i><i></i><i></i><i></i></div>
@@ -41,9 +42,11 @@
 
         <header id="top">
             <div class="pill" id="who"><span id="pname">PLAYER</span><b id="score">0</b></div>
-            <div id="feed"></div>
+            <div id="scorebar" class="pill" hidden>
+                <span id="sbMe">YOU</span><b id="sbScore">0 – 0</b><span id="sbOpp">OPPONENT</span>
+            </div>
             <div class="row">
-                <div class="pill stats">
+                <div class="pill stats" id="trainStats">
                     <span>K <b id="kills">0</b></span>
                     <span>ACC <b id="acc">0%</b></span>
                     <span>HS <b id="hs">0%</b></span>
@@ -53,31 +56,63 @@
                 <button id="exitBtn" class="icon" title="Exit">✕</button>
             </div>
         </header>
-
+        <div id="feed"></div>
         <div id="status"></div>
+        <div id="countdown" hidden></div>
 
         <footer id="bottom">
             <div class="weapon">
+                <div id="hpbox" hidden>
+                    <span>HP</span>
+                    <div class="bar"><i id="hpFill"></i></div>
+                    <b id="hpText">100</b>
+                </div>
                 <div class="wname" id="wname">PISTOL</div>
                 <div class="ammo"><b id="ammo">12</b><span>/ <span id="mag">12</span></span></div>
                 <button id="reloadBtn">RELOAD</button>
             </div>
             <button id="fireBtn">FIRE</button>
         </footer>
+
+        <div id="death" class="overlay" hidden>
+            <h2>ELIMINATED</h2>
+            <p id="deathBy"></p>
+            <p class="count">Respawn in <b id="deathCount">5</b></p>
+        </div>
+
+        <div id="result" class="overlay" hidden>
+            <h2 id="resTitle">VICTORY</h2>
+            <p id="resScore"></p>
+            <div class="actions">
+                <button id="againBtn" class="big">PLAY AGAIN</button>
+                <p id="resWait" class="wait">Waiting for the host to start a rematch…</p>
+                <button id="resLeave" class="ghost">LEAVE</button>
+            </div>
+        </div>
     </div>
 
     <!-- Start menu -->
     <section id="menu" class="panel">
         <div class="card">
             <h1>STRIKE ZONE <span>AR</span></h1>
-            <p class="sub">Training mode · v0.1</p>
+            <p class="sub">v0.2 · training and online 1v1</p>
 
             <label class="field">
                 <span>Your name</span>
                 <input id="nameInput" maxlength="16" placeholder="Player" autocomplete="nickname">
             </label>
 
-            <button id="startBtn" class="big">START (CAMERA)</button>
+            <div class="divider"><span>Online 1v1</span></div>
+            <button id="createBtn" class="big">CREATE ROOM</button>
+            <div class="join">
+                <input id="codeInput" maxlength="5" placeholder="CODE" autocomplete="off" autocapitalize="characters"
+                    spellcheck="false" aria-label="Room code">
+                <button id="joinBtn" class="big dark">JOIN</button>
+            </div>
+            <p class="note">Best on the same WiFi, or one phone's hotspot (with mobile data on).</p>
+
+            <div class="divider"><span>Solo</span></div>
+            <button id="trainBtn" class="big dark">TRAINING</button>
             <label class="alt">
                 or test with a video / photo
                 <input id="fileInput" type="file" accept="video/*,image/*" hidden>
@@ -87,10 +122,32 @@
 
             <ul class="how">
                 <li>Point the crosshair at a person and tap anywhere (or <b>FIRE</b>) to shoot.</li>
-                <li>Head <b>100</b> · Body <b>25</b> · Arms/legs <b>15</b>. A target respawns after 4 s.</li>
+                <li>Head <b>100</b> · Body <b>25</b> · Arms/legs <b>15</b>.</li>
                 <li>Keyboard: <b>Space</b> fire · <b>R</b> reload · <b>K</b> skeleton.</li>
             </ul>
             <p class="safety">⚠ Play only with friends who agreed to play, in a safe open space. Never near roads.</p>
+        </div>
+    </section>
+
+    <!-- Online room (lobby) -->
+    <section id="room" class="panel" hidden>
+        <div class="card">
+            <div class="roomcode"><span>ROOM CODE</span><b id="roomCode">·····</b></div>
+            <button id="shareBtn" class="ghost wide">Share invite link</button>
+            <ul id="roster"></ul>
+            <div id="hostOpts">
+                <span>First to</span>
+                <div class="seg" id="goalSeg">
+                    <button data-goal="3">3</button>
+                    <button data-goal="5" class="on">5</button>
+                    <button data-goal="10">10</button>
+                </div>
+                <span>kills</span>
+            </div>
+            <button id="startMatchBtn" class="big">START MATCH</button>
+            <p id="roomWait" class="wait">Waiting for the host to start…</p>
+            <p id="roomMsg" class="msg"></p>
+            <button id="leaveRoomBtn" class="ghost wide">LEAVE</button>
         </div>
     </section>
 
@@ -106,7 +163,7 @@
         </div>
     </section>
 
-    <script src="hit.js?v=1"></script>
-    <script type="module" src="game.js?v=1"></script>
+    <script src="hit.js?v=2"></script>
+    <script type="module" src="game.js?v=2"></script>
 </body>
 </html>

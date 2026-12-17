@@ -1,4 +1,4 @@
-# Strike Zone AR (v0.1, training mode)
+# Strike Zone AR (v0.2: training + online 1v1)
 
 Phone camera shooter: point the crosshair at a person, fire, and the game decides
 head / body / arm-leg hit using an on-device pose model (MediaPipe Pose, runs in the browser).
@@ -8,6 +8,7 @@ head / body / arm-leg hit using an on-device pose model (MediaPipe Pose, runs in
 - `style.css`: HUD, gun, crosshair, animations
 - `game.js`: camera, pose model, targets, shooting, sounds, kill photos
 - `hit.js`: hit geometry (pure functions: head circle, torso polygon, limb segments)
+- `net.js`: online 1v1 over PeerJS; the host is the referee (health, kills, respawns, winner)
 
 ## Run on a computer
 ```
@@ -30,7 +31,12 @@ Pistol: 12 rounds, 25 damage. Head ×4 (100, one-shot), body ×1, arms/legs ×0.
 Targets respawn after 4 s. Every kill saves a photo (📸 button).
 
 ## Roadmap
-- v0.2: 1v1 online with room codes, names, health sync
+- v0.2 ✅ 1v1 online: room codes, invite link, names, synced health, 3-2-1 start, 5 s respawn with 1.5 s shield, first to 3/5/10, rematch
 - v0.3: 3–6 players, identification by clothing colour, name tags, kill feed
 - v0.4: more weapons, sniper zoom, Bluetooth trigger
 - v0.5: GPS map, zone, loot, central database
+
+## Online 1v1
+One player taps **CREATE ROOM** and shares the code or invite link; the other enters the code and taps **JOIN**.
+Internet is needed only to connect; after that the phones talk directly, so the best setup is the same WiFi
+or one phone's hotspot (with mobile data on).
