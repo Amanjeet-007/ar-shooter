@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
     <meta name="theme-color" content="#0b0d10">
     <title>Strike Zone AR</title>
-    <link rel="stylesheet" href="style.css?v=5">
+    <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
     <!-- Game screen -->
@@ -188,50 +188,71 @@
         </div>
     </section>
 
-    <!-- Bluetooth trigger setup -->
+    <!-- Bluetooth trigger setup: 3 steps, one thing at a time -->
     <section id="trigger" class="panel" hidden>
-        <div class="card">
-            <h2>🎮 Bluetooth trigger</h2>
-            <ol class="steps">
-                <li>Pair your selfie remote or game controller in your phone's <b>Bluetooth settings</b>.</li>
-                <li>Come back here and press the button you want to <b>shoot</b> with.</li>
-            </ol>
-
-            <div class="slot" id="slotFire">
-                <div class="slothead"><span>SHOOT</span><small>hold = keep firing (SMG)</small></div>
-                <div class="pad" id="padFire">
-                    <div class="ring"></div>
-                    <b class="padtext">Press a button…</b>
-                    <small class="padsub"></small>
-                </div>
-                <button class="ghost wide" data-learn="fire">Change shoot button</button>
+        <div class="card tcard">
+            <div class="thead">
+                <button id="trigBack" class="tback" aria-label="Back">‹</button>
+                <b>Bluetooth trigger</b>
+                <span id="tStep" class="tstep">1 / 3</span>
             </div>
 
-            <div class="slot" id="slotAlt">
-                <div class="slothead"><span>SECOND BUTTON</span><small>optional</small></div>
-                <div class="pad small" id="padAlt">
-                    <div class="ring"></div>
-                    <b class="padtext">Not set</b>
-                    <small class="padsub"></small>
+            <div class="tview" data-view="connect">
+                <div class="tbig">🎮</div>
+                <h2>Shoot with a real button</h2>
+                <p class="tp">Use a Bluetooth <b>selfie remote</b> or a <b>game controller</b> as your trigger.</p>
+                <ol class="tlist">
+                    <li>Open your phone's <b>Settings → Bluetooth</b></li>
+                    <li>Turn the remote on and <b>connect</b> it</li>
+                    <li>Come back here</li>
+                </ol>
+                <button class="big" data-go="press">IT'S CONNECTED · NEXT</button>
+            </div>
+
+            <div class="tview" data-view="press" hidden>
+                <div class="pad listen" id="padLearn">
+                    <div class="ring"></div><div class="ring r2"></div>
+                    <b class="padtext">👆</b>
                 </div>
-                <div class="seg full" id="altSeg"></div>
-                <div class="row2">
-                    <button class="ghost" data-learn="alt">Set second button</button>
-                    <button class="ghost" id="clearAlt">Remove</button>
+                <h2 id="pressTitle">Press the button on your remote</h2>
+                <p class="tp" id="pressSub">The one you want to shoot with.</p>
+                <div class="tip" id="pressTip" hidden>
+                    <b>Nothing happening?</b>
+                    <ul>
+                        <li>Check the remote says <b>Connected</b> in Bluetooth settings.</li>
+                        <li>Selfie remotes often have 2 buttons. Try the <b>other</b> one (the small "Android" button).</li>
+                        <li>Some phones don't let the browser use the <b>volume</b> button. A game controller always works.</li>
+                    </ul>
                 </div>
             </div>
 
-            <p class="note" id="padNote"></p>
-            <details class="help" id="trigHelp">
-                <summary>Nothing happens when I press?</summary>
-                <ul>
-                    <li>Check the remote is <b>connected</b> in Bluetooth settings (not only paired).</li>
-                    <li>Many cheap selfie remotes have two buttons: one for iPhone (volume up) and one for Android (Enter). Try the other one.</li>
-                    <li>Some phones keep <b>volume keys</b> for themselves and don't pass them to the browser. A remote with an Enter button, or any <b>Bluetooth game controller</b>, always works.</li>
-                    <li>Without setup, a controller's <b>RT</b> or <b>A</b> button already shoots.</li>
-                </ul>
-            </details>
-            <button id="trigDone" class="big">DONE</button>
+            <div class="tview" data-view="ready" hidden>
+                <div class="pad ok" id="padTest">
+                    <div class="ring"></div>
+                    <b class="padtext" id="readyKey">Enter</b>
+                    <small class="padsub" id="readySub">✓ shoot button</small>
+                </div>
+                <h2>Ready! Press it to test</h2>
+                <p class="tp">Every press flashes red: that's a shot.</p>
+                <button id="trigDone" class="big">DONE</button>
+                <details class="extra" id="trigMore">
+                    <summary>+ More options</summary>
+                    <div class="exbox">
+                        <div class="exrow">
+                            <span>Second button</span>
+                            <b id="altState">Not set</b>
+                        </div>
+                        <p class="tp small">Give another button a job:</p>
+                        <div class="seg full" id="altSeg"></div>
+                        <button class="ghost wide" id="altSet">Set second button</button>
+                        <button class="ghost wide" id="clearAlt">Remove second button</button>
+                        <div class="row2">
+                            <button class="ghost" data-go="press">Change shoot button</button>
+                            <button class="ghost" id="trigRemove">Remove all</button>
+                        </div>
+                    </div>
+                </details>
+            </div>
         </div>
     </section>
 
@@ -262,6 +283,6 @@
     </section>
 
     <script src="hit.js?v=5"></script>
-    <script type="module" src="game.js?v=5"></script>
+    <script type="module" src="game.js?v=7"></script>
 </body>
 </html>

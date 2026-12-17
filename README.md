@@ -29,7 +29,7 @@ will not get camera access.
 Tap anywhere or **FIRE** to shoot (hold for the SMG) · weapon buttons · 🔭 scope · keyboard: Space/Enter fire, 1–4 weapon, Z scope, R reload, K skeleton.
 
 ## Bluetooth trigger
-Menu or room → **🎮 Bluetooth trigger**. Pair the remote or controller in the phone's Bluetooth settings,
+Menu or room → **🎮 Bluetooth trigger**: 3 simple steps (connect → press the button → test).  Pair the remote or controller in the phone's Bluetooth settings,
 then press the button you want to shoot with; the screen shows its name and every press flashes (test mode).
 - **Shoot** button: hold = keep firing (SMG).
 - **Second button** (optional): Scope, Next weapon or Reload.

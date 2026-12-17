@@ -1294,38 +1294,74 @@ const trig = makeTrigger({
     },
     onLearn(slot) {
         clearTimeout(helpTimer);
-        if (slot) { Sound.beep(true); buzz(40); }
-        renderTrigger();
+        if (slot) { Sound.beep(true); buzz(40); showTView("ready"); }
+        else showTView(trig.cfg.fire ? "ready" : "connect");      // Escape while listening
         renderTrigRows();
     },
     onTest(slot) {
-        replay($(slot === "fire" ? "padFire" : "padAlt"), "hit");
+        const pad = $("padTest");
+        $("readySub").textContent = slot === "fire" ? "BANG! 💥" : `✓ ${altName()}`;
+        replay(pad, "hit");
+        clearTimeout(testTimer);
+        testTimer = setTimeout(() => { $("readySub").textContent = "✓ shoot button"; }, 700);
         if (slot === "fire") Sound.shot("pistol"); else Sound.swap();
         buzz(30);
     },
-    onPad() { renderTrigger(); renderTrigBadge(); },
+    onPad() { renderTrigRows(); renderTrigBadge(); },
 });
 
 let trigReturn = "menu";
 let helpTimer = 0;
+let testTimer = 0;
+let tView = "connect";
 const altName = () => (ALT_ACTIONS.find((a) => a.id === trig.cfg.altAction) || ALT_ACTIONS[0]).name;
 
-function learn(slot) {
+// One step on screen at a time: connect -> press -> ready
+function showTView(view) {
+    tView = view;
+    for (const v of document.querySelectorAll("#trigger .tview")) v.hidden = v.dataset.view !== view;
+    $("tStep").textContent = `${{ connect: 1, press: 2, ready: 3 }[view]} / 3`;
+    if (view === "ready") renderReady();
+}
+
+function startListening(slot) {
     trig.learn(slot);
-    renderTrigger();
-    // No button seen for a while: open the tips
+    $("pressTitle").textContent = slot === "fire" ? "Press the button on your remote" : "Press the second button";
+    $("pressSub").textContent = slot === "fire" ? "The one you want to shoot with." : `It will do: ${altName()}.`;
+    $("pressTip").hidden = true;
+    showTView("press");
     clearTimeout(helpTimer);
-    helpTimer = setTimeout(() => { if (trig.learning === slot) $("trigHelp").open = true; }, 9000);
+    helpTimer = setTimeout(() => { if (trig.learning === slot) $("pressTip").hidden = false; }, 8000);
+}
+
+function renderReady() {
+    const { fire, alt } = trig.cfg;
+    $("readyKey").textContent = bindingLabel(fire);
+    $("readySub").textContent = "✓ shoot button";
+    $("altState").textContent = alt ? `${bindingLabel(alt)} → ${altName()}` : "Not set";
+    $("altState").classList.toggle("none", !alt);
+    $("altSet").textContent = alt ? "Change second button" : "Set second button";
+    $("clearAlt").hidden = !alt;
+    const seg = $("altSeg");
+    if (!seg.children.length) {
+        for (const a of ALT_ACTIONS) {
+            const b = document.createElement("button");
+            b.dataset.a = a.id;
+            b.textContent = a.name;
+            b.addEventListener("click", () => { trig.setAltAction(a.id); renderReady(); renderTrigRows(); });
+            seg.append(b);
+        }
+    }
+    for (const b of seg.children) b.classList.toggle("on", b.dataset.a === trig.cfg.altAction);
 }
 
 function openTrigger() {
     Sound.init();
     trigReturn = net.role ? "room" : "menu";
     showPanel("trigger");
-    $("trigHelp").open = false;
+    $("trigMore").open = false;
     trig.setTesting(true);
-    if (!trig.cfg.fire) learn("fire");
-    renderTrigger();
+    showTView(trig.cfg.fire ? "ready" : "connect");
 }
 
 function closeTrigger() {
@@ -1336,34 +1372,12 @@ function closeTrigger() {
     renderTrigRows();
 }
 
-function renderTrigger() {
-    for (const slot of ["fire", "alt"]) {
-        const pad = $(slot === "fire" ? "padFire" : "padAlt");
-        const b = trig.cfg[slot];
-        const listening = trig.learning === slot;
-        pad.classList.toggle("listen", listening);
-        pad.classList.toggle("ok", !!b && !listening);
-        pad.querySelector(".padtext").textContent = listening ? "Press a button…" : bindingLabel(b);
-        pad.querySelector(".padsub").textContent = listening
-            ? (slot === "fire" ? "the one you want to shoot with" : `the one for: ${altName()}`)
-            : b ? "✓ saved · press it to test" : "";
-        const btn = document.querySelector(`[data-learn="${slot}"]`);
-        btn.textContent = listening ? "Listening… (tap to cancel)" : b ? (slot === "fire" ? "Change shoot button" : "Change button") : (slot === "fire" ? "Set shoot button" : "Set second button");
-    }
-    $("clearAlt").hidden = !trig.cfg.alt;
-    const seg = $("altSeg");
-    if (!seg.children.length) {
-        for (const a of ALT_ACTIONS) {
-            const b = document.createElement("button");
-            b.dataset.a = a.id;
-            b.textContent = a.name;
-            b.addEventListener("click", () => { trig.setAltAction(a.id); renderTrigger(); renderTrigRows(); });
-            seg.append(b);
-        }
-    }
-    for (const b of seg.children) b.classList.toggle("on", b.dataset.a === trig.cfg.altAction);
-    const pad = trig.padName();
-    $("padNote").textContent = pad ? `🎮 Controller connected: ${pad.replace(/\s*\(.*$/, "")}` : "";
+function trigBack() {
+    if (tView === "press") {
+        trig.stopLearning();
+        clearTimeout(helpTimer);
+        showTView(trig.cfg.fire ? "ready" : "connect");
+    } else closeTrigger();
 }
 
 function renderTrigRows() {
@@ -1621,15 +1635,14 @@ $("shareBtn").addEventListener("click", (e) => share(e.currentTarget));
 $("leaveRoomBtn").addEventListener("click", () => { net.leave(); backToMenu(); });
 $("scanBtn").addEventListener("click", () => { Sound.init(); scanShirt(); });
 for (const row of document.querySelectorAll("[data-open-trigger]")) row.addEventListener("click", openTrigger);
-for (const b of document.querySelectorAll("[data-learn]")) {
-    b.addEventListener("click", (e) => {
-        e.currentTarget.blur();                     // a remote's Enter must not click it again
-        const slot = b.dataset.learn;
-        if (trig.learning === slot) { trig.stopLearning(); clearTimeout(helpTimer); renderTrigger(); } else learn(slot);
-    });
+for (const b of document.querySelectorAll("#trigger [data-go]")) {
+    b.addEventListener("click", (e) => { e.currentTarget.blur(); startListening("fire"); });   // blur: a remote's Enter must not click it again
 }
-$("clearAlt").addEventListener("click", () => { trig.clear("alt"); renderTrigger(); renderTrigRows(); });
+$("altSet").addEventListener("click", (e) => { e.currentTarget.blur(); startListening("alt"); });
+$("clearAlt").addEventListener("click", () => { trig.clear("alt"); renderReady(); renderTrigRows(); });
+$("trigRemove").addEventListener("click", () => { trig.clear("fire"); trig.clear("alt"); renderTrigRows(); showTView("connect"); });
 $("trigDone").addEventListener("click", closeTrigger);
+$("trigBack").addEventListener("click", trigBack);
 $("scanCancel").addEventListener("click", async () => {
     stopScan();
     showPanel(net.role ? "room" : "menu");

@@ -653,13 +653,6 @@ body.scoped #scope.hot b { transform: scale(1.6); }
 .trigrow.set .tt small { color: #4ade80; opacity: 1; }
 .trigrow .tgo { font-size: 22px; opacity: 0.5; }
 
-#trigger .card { text-align: left; }
-#trigger h2 { margin: 0 0 6px; }
-.steps { margin: 0 0 14px; padding-left: 20px; font-size: 14px; line-height: 1.5; opacity: 0.85; }
-.slot { padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: #0e1115; margin-bottom: 12px; }
-.slothead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
-.slothead span { font-weight: 900; letter-spacing: 0.14em; font-size: 12px; }
-.slothead small { opacity: 0.6; font-size: 12px; }
 .pad {
     position: relative;
     display: flex;
@@ -674,7 +667,6 @@ body.scoped #scope.hot b { transform: scale(1.6); }
     overflow: hidden;
     text-align: center;
 }
-.pad.small { height: 84px; }
 .pad .padtext { font-size: 18px; font-weight: 900; position: relative; }
 .pad .padsub { font-size: 12px; opacity: 0.65; position: relative; }
 .pad .ring {
@@ -702,10 +694,6 @@ body.scoped #scope.hot b { transform: scale(1.6); }
 .seg.full button { flex: 1; padding: 8px 4px; font-size: 13px; }
 .seg button:disabled { opacity: 0.45; cursor: default; }
 .row2 { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
-.help { margin: 4px 0 14px; font-size: 13px; }
-.help summary { cursor: pointer; font-weight: 700; color: var(--gold); }
-.help ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; opacity: 0.85; }
-.help[open] summary { margin-bottom: 4px; }
 #trigBadge { padding: 6px 9px; font-size: 14px; transition: background 0.1s; }
 #trigBadge[hidden] { display: none; }
 #trigBadge.flash { background: rgba(255, 59, 59, 0.6); }
@@ -761,3 +749,39 @@ body.scoped #scope.hot b { transform: scale(1.6); }
 @keyframes shake { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
 #weapons[hidden], #weapons button[hidden], #settingsBtn[hidden], #clearAlt[hidden] { display: none; }
 #padNote:empty { display: none; }
+
+/* v0.5.1: trigger setup as 3 steps */
+.tcard { text-align: center; }
+.thead { display: grid; grid-template-columns: 40px 1fr 40px; align-items: center; margin-bottom: 14px; font-size: 15px; }
+.tback { width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line); background: transparent; font-size: 24px; line-height: 1; padding: 0 0 3px; }
+.tstep { font-size: 12px; opacity: 0.55; font-weight: 700; }
+.tview[hidden] { display: none; }
+.tview h2 { margin: 14px 0 6px; font-size: 22px; }
+.tp { margin: 0 0 14px; font-size: 15px; line-height: 1.45; opacity: 0.85; }
+.tp.small { font-size: 13px; margin-bottom: 8px; }
+.tbig { font-size: 64px; line-height: 1; margin-top: 4px; }
+.tlist { text-align: left; margin: 0 auto 18px; padding: 12px 14px 12px 34px; max-width: 320px; border-radius: 12px; background: #0e1115; border: 1px solid var(--line); font-size: 15px; line-height: 1.9; }
+.tcard .pad { height: 190px; margin: 0; }
+.tcard .pad .ring { width: 120px; height: 120px; margin: -60px 0 0 -60px; }
+.tcard .pad .padtext { font-size: 30px; }
+.tcard .pad.listen { outline: none; }
+.tcard .pad.listen .r2 { animation-delay: 0.65s; }
+.tcard .pad.ok .ring { border-color: #4ade80; border-width: 3px; }
+.tcard .pad.ok.hit .ring { border-color: var(--accent); }
+.tip { text-align: left; margin-top: 6px; padding: 12px 14px; border-radius: 12px; background: rgba(255, 210, 63, 0.1); border: 1px solid rgba(255, 210, 63, 0.35); font-size: 14px; }
+.tip b { color: var(--gold); }
+.tip ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.5; }
+.tip[hidden] { display: none; }
+.extra { margin-top: 14px; text-align: left; }
+.extra summary { cursor: pointer; text-align: center; font-size: 14px; font-weight: 700; opacity: 0.75; padding: 6px; list-style: none; }
+.extra summary::-webkit-details-marker { display: none; }
+.extra[open] summary { opacity: 1; }
+.exbox { margin-top: 8px; padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: #0e1115; display: grid; gap: 8px; }
+.exrow { display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
+.exrow b { color: #4ade80; }
+.exrow b.none { color: inherit; opacity: 0.5; font-weight: 600; }
+.exbox .seg.full { margin: 0; }
+#clearAlt[hidden], #altSet[hidden] { display: none; }
+.exbox button.ghost { font-size: 12.5px; letter-spacing: 0.04em; padding: 10px 8px; }
+.exbox .row2 { grid-template-columns: 1fr 1fr; }
+.exbox .seg.full button { font-size: 12px; padding: 8px 2px; white-space: nowrap; }
