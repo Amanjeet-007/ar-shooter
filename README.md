@@ -1,4 +1,4 @@
-# Strike Zone AR (v0.4: 4 weapons, sniper scope, online 2–6 players)
+# Strike Zone AR (v0.5: Bluetooth trigger, host weapon choice, online 2–6 players)
 
 Phone camera shooter: point the crosshair at a person, fire, and the game decides
 head / body / arm-leg hit using an on-device pose model (MediaPipe Pose, runs in the browser).
@@ -9,6 +9,7 @@ head / body / arm-leg hit using an on-device pose model (MediaPipe Pose, runs in
 - `game.js`: camera, pose model, targets, shooting, sounds, kill photos
 - `hit.js`: hit geometry (pure functions: head circle, torso polygon, limb segments)
 - `net.js`: online play over PeerJS, 2–6 players; the host is the referee (health, kills, respawns, winner)
+- `trigger.js`: Bluetooth trigger: learns a key (selfie remote / keyboard) or a game-controller button (Gamepad API)
 - `weapons.js`: weapon table (damage, fire rate, magazine, reload, spread, zoom), shared by phones and host
 - `color.js`: clothing colours: palette, colour maths (CIELAB), sampling shirt/pants pixels from a pose
 
@@ -26,7 +27,16 @@ will not get camera access.
 
 ## Controls
 Tap anywhere or **FIRE** to shoot (hold for the SMG) · weapon buttons · 🔭 scope · keyboard: Space/Enter fire, 1–4 weapon, Z scope, R reload, K skeleton.
-Many Bluetooth selfie remotes send Enter, so they can work as a trigger.
+
+## Bluetooth trigger
+Menu or room → **🎮 Bluetooth trigger**. Pair the remote or controller in the phone's Bluetooth settings,
+then press the button you want to shoot with; the screen shows its name and every press flashes (test mode).
+- **Shoot** button: hold = keep firing (SMG).
+- **Second button** (optional): Scope, Next weapon or Reload.
+- Works with selfie remotes that send keys (Enter, volume up…) and any Bluetooth game controller.
+  Without setup, a controller's RT or A shoots. Some phones keep volume keys for themselves; then use
+  the remote's Enter/Android button or a controller.
+- Saved on the phone.
 
 ## Weapons
 | Weapon | Mag | Fire rate | Head / Body / Limb | Notes |
@@ -38,14 +48,18 @@ Many Bluetooth selfie remotes send Enter, so they can work as a trigger.
 
 While scoped, the pose model runs on a square crop of the centre, so people too far away for the
 normal view are still found (used only while the people seen are small, since a near person doesn't fit
-in the crop). The host checks every hit against this table and the weapon's fire rate.
+in the crop). The host checks every hit against this table, the weapon's fire rate and the weapons allowed in the match.
+
+In the room the host picks the weapons: **All weapons · Pistol duel · Sniper battle · Close combat**, or any mix
+with the weapon cards. Guests see the choice live (read-only).
 Training targets respawn after 4 s. Every kill saves a photo (📸 button).
 
 ## Roadmap
 - v0.2 ✅ 1v1 online: room codes, invite link, names, synced health, 3-2-1 start, 5 s respawn with 1.5 s shield, first to 3/5/10, rematch
 - v0.3 ✅ 2–6 players free-for-all, identification by shirt/pants colour (palette or selfie scan), name tags, scoreboard, ranking
 - v0.4 ✅ pistol, SMG, shotgun, sniper with 3× scope (zoomed detection finds far people)
-- next: Bluetooth trigger, loadouts chosen by the host, ammo pickups
+- v0.5 ✅ Bluetooth trigger setup (keys + game controllers, hold to fire, second button), host match settings: kills to win and allowed weapons (presets + custom), settings shown live to everyone, back-to-room after a match
+- next: ammo pickups, teams
 - v0.5: GPS map, zone, loot, central database
 
 ## Online (2–6 players)

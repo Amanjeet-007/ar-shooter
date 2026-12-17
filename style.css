@@ -631,3 +631,133 @@ body.scoped #scope.hot b { transform: scale(1.6); }
     #weapons button { height: 30px; }
     #scopeBtn { width: 50px; height: 50px; font-size: 20px; }
 }
+
+/* ---------- v0.5: Bluetooth trigger, match settings ---------- */
+.trigrow {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: #0e1115;
+    text-align: left;
+}
+.trigrow:active { transform: scale(0.99); }
+.trigrow .ti { font-size: 22px; }
+.trigrow .tt { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.trigrow .tt b { font-size: 14px; }
+.trigrow .tt small { font-size: 12px; opacity: 0.65; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trigrow.set .tt small { color: #4ade80; opacity: 1; }
+.trigrow .tgo { font-size: 22px; opacity: 0.5; }
+
+#trigger .card { text-align: left; }
+#trigger h2 { margin: 0 0 6px; }
+.steps { margin: 0 0 14px; padding-left: 20px; font-size: 14px; line-height: 1.5; opacity: 0.85; }
+.slot { padding: 12px; border-radius: 14px; border: 1px solid var(--line); background: #0e1115; margin-bottom: 12px; }
+.slothead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+.slothead span { font-weight: 900; letter-spacing: 0.14em; font-size: 12px; }
+.slothead small { opacity: 0.6; font-size: 12px; }
+.pad {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 128px;
+    margin-bottom: 10px;
+    border-radius: 12px;
+    background: radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.05), transparent 70%);
+    overflow: hidden;
+    text-align: center;
+}
+.pad.small { height: 84px; }
+.pad .padtext { font-size: 18px; font-weight: 900; position: relative; }
+.pad .padsub { font-size: 12px; opacity: 0.65; position: relative; }
+.pad .ring {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 86px;
+    height: 86px;
+    margin: -43px 0 0 -43px;
+    border-radius: 50%;
+    border: 2px solid var(--line);
+}
+.pad.listen { outline: 2px dashed rgba(125, 211, 252, 0.7); outline-offset: -2px; }
+.pad.listen .ring { border-color: #7dd3fc; animation: listen 1.3s ease-out infinite; }
+@keyframes listen {
+    0% { transform: scale(0.6); opacity: 1; }
+    100% { transform: scale(1.8); opacity: 0; }
+}
+.pad.ok .padtext { color: #4ade80; }
+.pad.hit { animation: padhit 0.35s ease-out; }
+.pad.hit .ring { border-color: var(--accent); animation: bang 0.35s ease-out; }
+@keyframes padhit { 0% { background-color: rgba(255, 59, 59, 0.35); } 100% { background-color: transparent; } }
+@keyframes bang { 0% { transform: scale(0.5); opacity: 1; border-width: 6px; } 100% { transform: scale(2.2); opacity: 0; } }
+.seg.full { width: 100%; margin-bottom: 10px; }
+.seg.full button { flex: 1; padding: 8px 4px; font-size: 13px; }
+.seg button:disabled { opacity: 0.45; cursor: default; }
+.row2 { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.help { margin: 4px 0 14px; font-size: 13px; }
+.help summary { cursor: pointer; font-weight: 700; color: var(--gold); }
+.help ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.5; opacity: 0.85; }
+.help[open] summary { margin-bottom: 4px; }
+#trigBadge { padding: 6px 9px; font-size: 14px; transition: background 0.1s; }
+#trigBadge[hidden] { display: none; }
+#trigBadge.flash { background: rgba(255, 59, 59, 0.6); }
+
+#settings { padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: #0e1115; }
+.sethead { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+.sethead b { font-size: 14px; }
+.sethead small { font-size: 12px; opacity: 0.6; }
+.setrow { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 14px; font-weight: 700; margin-bottom: 12px; }
+.setlabel { font-size: 12px; font-weight: 800; letter-spacing: 0.14em; opacity: 0.7; margin-bottom: 8px; }
+.presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.presets button {
+    padding: 6px 11px;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: transparent;
+    font-size: 12.5px;
+    font-weight: 700;
+}
+.presets button.on { background: var(--accent); border-color: var(--accent); }
+.wcards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.wcard {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 9px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.03);
+    text-align: left;
+    opacity: 0.55;
+}
+.wcard b { font-size: 13px; letter-spacing: 0.08em; }
+.wcard small { font-size: 11.5px; opacity: 0.75; }
+.wcard::after {
+    content: "";
+    position: absolute;
+    right: 9px;
+    top: 9px;
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+}
+.wcard.on { opacity: 1; border-color: var(--accent); background: rgba(255, 59, 59, 0.08); }
+.wcard.on::after { background: var(--accent); border-color: var(--accent); content: "✓"; font-size: 11px; font-weight: 900; display: grid; place-items: center; }
+#settings.readonly .wcard, #settings.readonly .presets button, #settings.readonly .seg button { pointer-events: none; }
+#settings.readonly .presets button:not(.on) { display: none; }
+#settings.readonly .wcard:not(.on) { display: none; }
+.wcard.shake { animation: shake 0.3s; }
+@keyframes shake { 25% { transform: translateX(-4px); } 75% { transform: translateX(4px); } }
+#weapons[hidden], #weapons button[hidden], #settingsBtn[hidden], #clearAlt[hidden] { display: none; }
+#padNote:empty { display: none; }

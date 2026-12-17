@@ -12,7 +12,7 @@
      get the same state snapshots and events.
    - Times are sent as "ms remaining", so phone clocks don't matter.
    ========================================================= */
-import { WEAPONS, damage } from "./weapons.js?v=4";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=5";
 
 const PEER_SRC = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIX = "strikezone-v1-";
@@ -26,6 +26,16 @@ const SHIELD_MS = 1500;          // no damage right after (re)spawn
 const COUNTDOWN_MS = 3000;
 
 export const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LEN);
+const ALL_WEAPONS = WEAPON_LIST.map((w) => w.id);
+
+// Match settings chosen by the host: kills to win and the allowed weapons
+export function cleanSettings(x) {
+    const goal = [3, 5, 10].includes(x && x.goal) ? x.goal : 5;
+    let weapons = Array.isArray(x && x.weapons) ? ALL_WEAPONS.filter((id) => x.weapons.includes(id)) : ALL_WEAPONS;
+    if (!weapons.length) weapons = ALL_WEAPONS;
+    return { goal, weapons };
+}
+
 const cleanName = (s, i) => String(s || "").trim().slice(0, 16) || `Player ${i + 1}`;
 
 // A look arrives from another phone: keep only well-formed numbers
@@ -74,6 +84,7 @@ export function makeNet(h) {
     // Host
     let roster = [];            // [{ name, look, conn }] — index 0 = host (conn null)
     let M = null;               // the match; M.p[i] lines up with M.players[i]
+    let settings = cleanSettings(null);
     // Guest
     let hostConn = null;
     let lastRoom = null;
@@ -136,8 +147,8 @@ export function makeNet(h) {
     // Everyone gets the list and their own index in it
     function sendRoom() {
         const players = publicList();
-        roster.forEach((r, i) => send(r.conn, { t: "room", code, players, you: i }));
-        h.onRoom({ code, role, you: 0, players });
+        roster.forEach((r, i) => send(r.conn, { t: "room", code, players, you: i, settings }));
+        h.onRoom({ code, role, you: 0, players, settings });
     }
 
     function deny(c, why) {
@@ -205,21 +216,38 @@ export function makeNet(h) {
         }
     }
 
-    function startMatch(goal) {
+    // After a match: everyone back to the room (host can change settings, new players can join)
+    function toRoom() {
+        if (role !== "host") return;
+        M = null;
+        clearInterval(tickTimer);
+        roster.forEach((r) => send(r.conn, { t: "lobby" }));
+        h.onLobby?.();
+        sendRoom();
+    }
+
+    function setSettings(part) {
+        if (role !== "host") return;
+        settings = cleanSettings({ ...settings, ...part });
+        sendRoom();
+    }
+
+    function startMatch() {
         if (role !== "host" || roster.length < 2) return;
         const now = performance.now();
         const players = publicList();
         roster.forEach((r, i) => { if (r.conn) r.conn.slot = i; });
         M = {
             st: "count",
-            goal: [3, 5, 10].includes(goal) ? goal : 5,
+            goal: settings.goal,
+            weapons: settings.weapons,
             winner: -1,
             countUntil: now + COUNTDOWN_MS,
             players,
             p: players.map(() => ({ hp: MAX_HP, k: 0, d: 0, deadUntil: 0, shieldUntil: now + COUNTDOWN_MS + SHIELD_MS, lastHit: 0, gone: false })),
         };
-        roster.forEach((r, i) => send(r.conn, { t: "start", players, goal: M.goal, you: i }));
-        h.onStart({ players, goal: M.goal, you: 0 });
+        roster.forEach((r, i) => send(r.conn, { t: "start", players, goal: M.goal, weapons: M.weapons, you: i }));
+        h.onStart({ players, goal: M.goal, weapons: M.weapons, you: 0 });
         broadcast();
         clearInterval(tickTimer);
         tickTimer = setInterval(tick, 100);
@@ -250,6 +278,7 @@ export function makeNet(h) {
     function applyHit(by, to, part, weapon, mult) {
         const W = WEAPONS[weapon] || WEAPONS.pistol;
         if (!M || M.st !== "play" || !W.dmg[part] || by === to) return;
+        if (!M.weapons.includes(W.id)) return;          // weapon not allowed in this match
         const now = performance.now();
         const shooter = M.p[by];
         const target = M.p[to];
@@ -343,16 +372,20 @@ export function makeNet(h) {
         if (m.t === "room") {
             clearTimeout(joinTimer);
             role = "guest";
-            lastRoom = { code: cleanCode(m.code) || code, role, you: m.you | 0, players: cleanPlayers(m.players) };
+            lastRoom = { code: cleanCode(m.code) || code, role, you: m.you | 0, players: cleanPlayers(m.players), settings: cleanSettings(m.settings) };
             h.onRoom(lastRoom);
         } else if (m.t === "deny") {
             fail(String(m.why || "The host declined."));
         } else if (m.t === "start") {
-            h.onStart({ players: cleanPlayers(m.players), goal: m.goal | 0 || 5, you: m.you | 0 });
+            const st = cleanSettings({ goal: m.goal, weapons: m.weapons });
+            h.onStart({ players: cleanPlayers(m.players), goal: st.goal, weapons: st.weapons, you: m.you | 0 });
         } else if (m.t === "state" && m.s) {
             h.onState(m.s);
         } else if (m.t === "ev" && m.ev) {
             h.onEvent(m.ev);
+        } else if (m.t === "lobby") {
+            h.onLobby?.();
+            if (lastRoom) h.onRoom(lastRoom);
         } else if (m.t === "abort") {
             h.onLeft(String(m.why || "The match was stopped."), true);
             if (lastRoom) h.onRoom(lastRoom);
@@ -370,7 +403,10 @@ export function makeNet(h) {
         join,
         setLook,
         startMatch,
-        rematch: (goal) => startMatch(goal ?? M?.goal),
+        rematch: startMatch,
+        setSettings,
+        toRoom,
+        get settings() { return settings; },
         sendHit,
         leave: cleanup,
         get role() { return role; },

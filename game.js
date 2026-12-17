@@ -1,5 +1,5 @@
 /* =========================================================
-   Strike Zone AR, v0.4 (4 weapons, sniper scope, online 2–6 players)
+   Strike Zone AR, v0.5 (Bluetooth trigger, host weapon choice, 4 weapons, online 2–6 players)
    - Back camera fills the screen; a pose model finds people.
    - The crosshair is the screen centre (= the frame centre, since
      the video is "object-fit: cover" and centred).
@@ -10,9 +10,10 @@
                kills and respawns; every phone draws its state.
    ========================================================= */
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-import { makeNet, cleanCode, CODE_LEN, MAX_HP } from "./net.js?v=4";
-import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=4";
-import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=4";
+import { makeNet, cleanCode, CODE_LEN, MAX_HP } from "./net.js?v=5";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=5";
+import { makeTrigger, bindingLabel, ALT_ACTIONS } from "./trigger.js?v=5";
+import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=5";
 
 const Hit = window.Hit;
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
@@ -57,6 +58,7 @@ const S = {
     nextId: 1,
     aim: null,
     weapon: WEAPONS.pistol,
+    allowed: WEAPON_LIST.map((w) => w.id),   // weapons this match lets you use
     mags: {},                // ammo left in the weapons not in hand
     ammo: WEAPONS.pistol.mag,
     switching: false,
@@ -77,7 +79,8 @@ const S = {
 };
 
 // Online match as last told by the host (times converted to this phone's clock)
-const O = { players: [], you: 0, goal: 5, st: "", winner: -1, countUntil: 0, p: [] };
+const O = { players: [], you: 0, goal: 5, weapons: [], st: "", winner: -1, countUntil: 0, p: [] };
+const ALL_IDS = WEAPON_LIST.map((w) => w.id);
 const meP = () => O.p[O.you];
 const nameOf = (i) => (O.players[i] && O.players[i].name) || "?";
 
@@ -515,7 +518,7 @@ function fire() {
 
 function switchWeapon(id) {
     const W = WEAPONS[id];
-    if (!W || !S.running || W === S.weapon) return;
+    if (!W || !S.running || W === S.weapon || !S.allowed.includes(id)) return;
     S.mags[S.weapon.id] = S.ammo;
     S.reloadToken++;                     // cancels a reload in progress
     S.reloading = false;
@@ -531,6 +534,11 @@ function switchWeapon(id) {
     hud();
     setTimeout(() => { if (token === S.switchToken) { setGun(W.id); gunwrap.classList.remove("switching"); } }, SWITCH_MS / 2);
     setTimeout(() => { if (token === S.switchToken) { S.switching = false; hud(); } }, SWITCH_MS);
+}
+
+function nextWeapon() {
+    const i = S.allowed.indexOf(S.weapon.id);
+    switchWeapon(S.allowed[(i + 1) % S.allowed.length]);
 }
 
 function setScope(on) {
@@ -755,6 +763,7 @@ function showResult() {
     });
     const isHost = net.role === "host";
     $("againBtn").hidden = !isHost;
+    $("settingsBtn").hidden = !isHost;
     $("resWait").hidden = isHost;
     $("death").hidden = true;
     r.hidden = false;
@@ -1006,7 +1015,11 @@ function renderWeapons() {
             box.append(b);
         }
     }
-    for (const b of box.children) b.classList.toggle("on", b.dataset.w === S.weapon.id);
+    for (const b of box.children) {
+        b.classList.toggle("on", b.dataset.w === S.weapon.id);
+        b.hidden = !S.allowed.includes(b.dataset.w);
+    }
+    box.hidden = S.allowed.length < 2;          // nothing to switch to
 }
 
 /* ---------------- HUD ---------------- */
@@ -1066,7 +1079,7 @@ function feed(text, kind = "") {
 
 /* ---------------- Screens ---------------- */
 function showPanel(id) {
-    for (const p of ["menu", "room", "scan"]) $(p).hidden = p !== id;
+    for (const p of ["menu", "room", "scan", "trigger"]) $(p).hidden = p !== id;
 }
 function menuMsg(text) { $("menuMsg").textContent = text; }
 function roomMsg(text) { $("roomMsg").textContent = text; }
@@ -1081,18 +1094,20 @@ function readName() {
     return S.name;
 }
 
-async function enterStage(mode) {
+async function enterStage(mode, allowed = ALL_IDS) {
     S.mode = mode;
+    const first = WEAPONS[allowed.includes("pistol") ? "pistol" : allowed[0]];
     Object.assign(S, {
-        running: true, targets: [], links: [], poses: [], nextId: 1, aim: null,
-        weapon: WEAPONS.pistol, mags: {}, ammo: WEAPONS.pistol.mag, switching: false, trigger: false,
+        running: true, targets: [], links: [], poses: [], nextId: 1, aim: null, allowed,
+        weapon: first, mags: {}, ammo: first.mag, switching: false, trigger: false,
         reloading: false, floats: [], stats: { shots: 0, hits: 0, heads: 0, kills: 0, score: 0 },
     });
     S.reloadToken++;
     S.switchToken++;
     gunwrap.classList.remove("reloading", "switching");
-    setGun("pistol");
+    setGun(first.id);
     renderWeapons();
+    renderTrigBadge();
     const online = mode === "online";
     document.body.classList.add("playing");
     document.body.classList.toggle("online", online);
@@ -1264,6 +1279,110 @@ async function scanShirt() {
     }
 }
 
+/* ---------------- Bluetooth trigger ---------------- */
+const trig = makeTrigger({
+    active: () => S.running,
+    onFire(down) {
+        S.trigger = down;
+        if (down) { fire(); flashBadge(); }
+    },
+    onAlt(action) {
+        if (action === "scope") setScope(!S.scoped);
+        else if (action === "next") nextWeapon();
+        else reload();
+        flashBadge();
+    },
+    onLearn(slot) {
+        clearTimeout(helpTimer);
+        if (slot) { Sound.beep(true); buzz(40); }
+        renderTrigger();
+        renderTrigRows();
+    },
+    onTest(slot) {
+        replay($(slot === "fire" ? "padFire" : "padAlt"), "hit");
+        if (slot === "fire") Sound.shot("pistol"); else Sound.swap();
+        buzz(30);
+    },
+    onPad() { renderTrigger(); renderTrigBadge(); },
+});
+
+let trigReturn = "menu";
+let helpTimer = 0;
+const altName = () => (ALT_ACTIONS.find((a) => a.id === trig.cfg.altAction) || ALT_ACTIONS[0]).name;
+
+function learn(slot) {
+    trig.learn(slot);
+    renderTrigger();
+    // No button seen for a while: open the tips
+    clearTimeout(helpTimer);
+    helpTimer = setTimeout(() => { if (trig.learning === slot) $("trigHelp").open = true; }, 9000);
+}
+
+function openTrigger() {
+    Sound.init();
+    trigReturn = net.role ? "room" : "menu";
+    showPanel("trigger");
+    $("trigHelp").open = false;
+    trig.setTesting(true);
+    if (!trig.cfg.fire) learn("fire");
+    renderTrigger();
+}
+
+function closeTrigger() {
+    clearTimeout(helpTimer);
+    trig.setTesting(false);
+    showPanel(trigReturn);
+    if (trigReturn === "room" && lastRoom) renderRoom(lastRoom);
+    renderTrigRows();
+}
+
+function renderTrigger() {
+    for (const slot of ["fire", "alt"]) {
+        const pad = $(slot === "fire" ? "padFire" : "padAlt");
+        const b = trig.cfg[slot];
+        const listening = trig.learning === slot;
+        pad.classList.toggle("listen", listening);
+        pad.classList.toggle("ok", !!b && !listening);
+        pad.querySelector(".padtext").textContent = listening ? "Press a button…" : bindingLabel(b);
+        pad.querySelector(".padsub").textContent = listening
+            ? (slot === "fire" ? "the one you want to shoot with" : `the one for: ${altName()}`)
+            : b ? "✓ saved · press it to test" : "";
+        const btn = document.querySelector(`[data-learn="${slot}"]`);
+        btn.textContent = listening ? "Listening… (tap to cancel)" : b ? (slot === "fire" ? "Change shoot button" : "Change button") : (slot === "fire" ? "Set shoot button" : "Set second button");
+    }
+    $("clearAlt").hidden = !trig.cfg.alt;
+    const seg = $("altSeg");
+    if (!seg.children.length) {
+        for (const a of ALT_ACTIONS) {
+            const b = document.createElement("button");
+            b.dataset.a = a.id;
+            b.textContent = a.name;
+            b.addEventListener("click", () => { trig.setAltAction(a.id); renderTrigger(); renderTrigRows(); });
+            seg.append(b);
+        }
+    }
+    for (const b of seg.children) b.classList.toggle("on", b.dataset.a === trig.cfg.altAction);
+    const pad = trig.padName();
+    $("padNote").textContent = pad ? `🎮 Controller connected: ${pad.replace(/\s*\(.*$/, "")}` : "";
+}
+
+function renderTrigRows() {
+    const { fire, alt } = trig.cfg;
+    const text = fire
+        ? `${bindingLabel(fire)} shoots${alt ? ` · ${bindingLabel(alt)}: ${altName()}` : ""}`
+        : trig.padName() ? "Controller connected · RT shoots · tap to set up" : "Not set · tap to set up";
+    for (const row of document.querySelectorAll("[data-open-trigger]")) {
+        row.classList.toggle("set", !!fire);
+        row.querySelector(".trigState").textContent = text;
+    }
+}
+
+function renderTrigBadge() {
+    $("trigBadge").hidden = !(trig.cfg.fire || trig.padName());
+}
+
+function flashBadge() { replay($("trigBadge"), "flash", 120); }
+
 /* ---------------- Online room ---------------- */
 let lastRoom = null;
 
@@ -1274,19 +1393,26 @@ const net = makeNet({
         setMenuBusy(false);
         menuMsg("");
         renderRoom(r);
-        if (!S.running && $("scan").hidden) showPanel("room");
+        if (!S.running && $("scan").hidden && $("trigger").hidden) showPanel("room");
+    },
+    onLobby() {
+        leaveStage();
+        if ($("trigger").hidden) showPanel("room");
+        roomMsg("");
     },
     onError(text) { stopScan(); backToMenu(text); },
     onStart(info) {
         O.players = info.players;
         O.you = info.you;
         O.goal = info.goal;
+        O.weapons = info.weapons;
         O.p = [];
         stopScan();
+        trig.setTesting(false);
         showPanel(null);
         roomMsg("");
         prepareSource().then((err) => { if (err) status(err); });
-        enterStage("online");
+        enterStage("online", info.weapons);
     },
     onState: applyState,
     onEvent,
@@ -1302,7 +1428,67 @@ const net = makeNet({
     },
 });
 
-let goal = 5;
+/* ---------------- Match settings (host chooses, everyone sees) ---------------- */
+const PRESETS = [
+    { name: "All weapons", w: ALL_IDS },
+    { name: "Pistol duel", w: ["pistol"] },
+    { name: "Sniper battle", w: ["sniper"] },
+    { name: "Close combat", w: ["smg", "shotgun"] },
+];
+const sameSet = (a, b) => a.length === b.length && a.every((x) => b.includes(x));
+const weaponStats = (W) => [
+    `${W.mag} rds`,
+    `${W.dmg.body} body`,
+    W.auto ? "auto" : "",
+    W.spread ? "close range" : "",
+    W.zoom ? `${W.zoom}× scope` : "",
+].filter(Boolean).join(" · ");
+
+function renderSettings(st, isHost) {
+    const box = $("settings");
+    box.classList.toggle("readonly", !isHost);
+    $("setBy").textContent = isHost ? "You choose · everyone sees it" : "Set by the host";
+    for (const b of $("goalSeg").children) b.classList.toggle("on", Number(b.dataset.goal) === st.goal);
+
+    const pre = $("presets");
+    pre.innerHTML = "";
+    let matched = false;
+    for (const p of PRESETS) {
+        const b = document.createElement("button");
+        b.textContent = p.name;
+        const on = sameSet(p.w, st.weapons);
+        matched ||= on;
+        b.classList.toggle("on", on);
+        b.addEventListener("click", () => net.setSettings({ weapons: p.w }));
+        pre.append(b);
+    }
+    if (!matched) {
+        const b = document.createElement("button");
+        b.textContent = "Custom";
+        b.className = "on";
+        b.disabled = true;
+        pre.append(b);
+    }
+
+    const cards = $("wcards");
+    cards.innerHTML = "";
+    for (const W of WEAPON_LIST) {
+        const c = document.createElement("button");
+        c.className = "wcard";
+        c.classList.toggle("on", st.weapons.includes(W.id));
+        const n = document.createElement("b");
+        n.textContent = W.name;
+        const d = document.createElement("small");
+        d.textContent = weaponStats(W);
+        c.append(n, d);
+        c.addEventListener("click", () => {
+            const has = st.weapons.includes(W.id);
+            if (has && st.weapons.length === 1) { replay(c, "shake"); return; }   // at least one weapon
+            net.setSettings({ weapons: has ? st.weapons.filter((x) => x !== W.id) : [...st.weapons, W.id] });
+        });
+        cards.append(c);
+    }
+}
 
 function renderRoom(r) {
     $("roomCode").textContent = r.code;
@@ -1345,7 +1531,7 @@ function renderRoom(r) {
 
     const isHost = r.role === "host";
     const enough = r.players.length >= 2;
-    $("hostOpts").hidden = !isHost;
+    renderSettings(r.settings || { goal: 5, weapons: ALL_IDS }, isHost);
     $("startMatchBtn").hidden = !isHost;
     $("startMatchBtn").disabled = !enough;
     $("startMatchBtn").textContent = enough ? `START MATCH (${r.players.length} PLAYERS)` : "WAITING FOR PLAYERS…";
@@ -1428,21 +1614,30 @@ $("fileInput").addEventListener("change", (e) => {
 
 $("goalSeg").addEventListener("click", (e) => {
     const b = e.target.closest("[data-goal]");
-    if (!b) return;
-    goal = Number(b.dataset.goal);
-    for (const x of $("goalSeg").children) x.classList.toggle("on", x === b);
+    if (b) net.setSettings({ goal: Number(b.dataset.goal) });
 });
-$("startMatchBtn").addEventListener("click", () => { Sound.init(); net.startMatch(goal); });
+$("startMatchBtn").addEventListener("click", () => { Sound.init(); net.startMatch(); });
 $("shareBtn").addEventListener("click", (e) => share(e.currentTarget));
 $("leaveRoomBtn").addEventListener("click", () => { net.leave(); backToMenu(); });
 $("scanBtn").addEventListener("click", () => { Sound.init(); scanShirt(); });
+for (const row of document.querySelectorAll("[data-open-trigger]")) row.addEventListener("click", openTrigger);
+for (const b of document.querySelectorAll("[data-learn]")) {
+    b.addEventListener("click", (e) => {
+        e.currentTarget.blur();                     // a remote's Enter must not click it again
+        const slot = b.dataset.learn;
+        if (trig.learning === slot) { trig.stopLearning(); clearTimeout(helpTimer); renderTrigger(); } else learn(slot);
+    });
+}
+$("clearAlt").addEventListener("click", () => { trig.clear("alt"); renderTrigger(); renderTrigRows(); });
+$("trigDone").addEventListener("click", closeTrigger);
 $("scanCancel").addEventListener("click", async () => {
     stopScan();
     showPanel(net.role ? "room" : "menu");
     const err = await prepareSource();
     if (err) roomMsg(err);
 });
-$("againBtn").addEventListener("click", () => net.rematch(goal));
+$("againBtn").addEventListener("click", () => net.rematch());
+$("settingsBtn").addEventListener("click", () => net.toRoom());
 $("resLeave").addEventListener("click", () => { net.leave(); backToMenu(); });
 
 $("stage").addEventListener("pointerdown", (e) => {
@@ -1507,4 +1702,5 @@ window.addEventListener("keyup", (e) => {
     if (["Space", "Enter", "NumpadEnter"].includes(e.code)) S.trigger = false;
 });
 
-window.SZ = { S, O, net, fire, reload, identify, switchWeapon, setScope };
+window.SZ = { S, O, net, fire, reload, identify, switchWeapon, setScope, trig };
+renderTrigRows();
