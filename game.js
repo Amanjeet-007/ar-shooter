@@ -1,5 +1,5 @@
 /* =========================================================
-   Strike Zone AR, v0.3 (training + online, 2–6 players)
+   Strike Zone AR, v0.4 (4 weapons, sniper scope, online 2–6 players)
    - Back camera fills the screen; a pose model finds people.
    - The crosshair is the screen centre (= the frame centre, since
      the video is "object-fit: cover" and centred).
@@ -10,14 +10,16 @@
                kills and respawns; every phone draws its state.
    ========================================================= */
 import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
-import { makeNet, cleanCode, CODE_LEN, DMG, MAX_HP } from "./net.js?v=3";
-import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=3";
+import { makeNet, cleanCode, CODE_LEN, MAX_HP } from "./net.js?v=4";
+import { WEAPONS, WEAPON_LIST, damage } from "./weapons.js?v=4";
+import { SHIRTS, PANTS, sampleBody, lookDistance, dist, fromHex } from "./color.js?v=4";
 
 const Hit = window.Hit;
 const WASM = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
 const MODEL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
 
-const WEAPON = { name: "PISTOL", mag: 12, fireDelay: 220, reloadMs: 1400 };
+const SWITCH_MS = 350;       // weapon change time
+const FAR_SIZE = 0.07;       // person smaller than this (share of frame) = far: scope crop helps
 const TRAIN_RESPAWN_MS = 4000;
 const LOST_MS = 1500;        // forget a person not seen for this long
 const FRESH_MS = 450;        // poses older than this don't count for a shot
@@ -36,6 +38,8 @@ const ctx = canvas.getContext("2d");
 const gunwrap = $("gunwrap");
 const sampler = document.createElement("canvas");
 const sctx = sampler.getContext("2d", { willReadFrequently: true });
+const cropCanvas = document.createElement("canvas");   // zoomed centre for the model while scoped
+const cropCtx = cropCanvas.getContext("2d");
 
 const S = {
     mode: "training",        // "training" | "online"
@@ -52,9 +56,17 @@ const S = {
     targets: [],
     nextId: 1,
     aim: null,
-    ammo: WEAPON.mag,
+    weapon: WEAPONS.pistol,
+    mags: {},                // ammo left in the weapons not in hand
+    ammo: WEAPONS.pistol.mag,
+    switching: false,
+    switchToken: 0,
+    reloadToken: 0,
+    scoped: false,
+    zoom: 1,
+    trigger: false,          // fire held down (SMG keeps firing)
     reloading: false,
-    lastShot: 0,
+    readyAt: 0,
     stats: { shots: 0, hits: 0, heads: 0, kills: 0, score: 0 },
     floats: [],
     photos: [],
@@ -125,9 +137,16 @@ const Sound = (() => {
 
     return {
         init,
-        shot() { burst(0.22, 0.9, 6500); tone("sine", 150, 45, 0.18, 0.8); },
+        shot(id) {
+            if (id === "smg") { burst(0.12, 0.6, 5000); tone("sine", 190, 60, 0.1, 0.5); }
+            else if (id === "shotgun") { burst(0.45, 1, 3200); tone("sine", 110, 32, 0.4, 0.95); }
+            else if (id === "sniper") { burst(0.7, 1, 9000); tone("sine", 130, 28, 0.55, 0.95); tone("square", 2600, 700, 0.06, 0.12); }
+            else { burst(0.22, 0.9, 6500); tone("sine", 150, 45, 0.18, 0.8); }
+        },
+        scope() { tone("triangle", 500, 950, 0.08, 0.12); },
+        swap() { tone("square", 700, 0, 0.03, 0.12); tone("square", 480, 0, 0.04, 0.14, 0.15); },
         empty() { tone("square", 1900, 0, 0.03, 0.12); },
-        reload() { tone("square", 900, 0, 0.04, 0.18); tone("square", 620, 0, 0.05, 0.22, WEAPON.reloadMs / 1000 - 0.25); },
+        reload(ms) { tone("square", 900, 0, 0.04, 0.18); tone("square", 620, 0, 0.05, 0.22, ms / 1000 - 0.25); },
         hit() { tone("sine", 1300, 0, 0.06, 0.35); },
         head() { tone("sine", 1900, 0, 0.25, 0.4); tone("sine", 2850, 0, 0.2, 0.2); },
         kill() { tone("sawtooth", 230, 70, 0.35, 0.25, 0.05); },
@@ -314,7 +333,7 @@ function identify(w, h) {
     }
 
     // Small copy of the frame to read clothing pixels from
-    const sw = 160;
+    const sw = Math.min(480, Math.round(160 * S.zoom));   // more pixels when scoped (far people)
     const sh = Math.max(1, Math.round((sw * h) / w));
     if (sampler.width !== sw || sampler.height !== sh) { sampler.width = sw; sampler.height = sh; }
     let img;
@@ -351,6 +370,30 @@ function identify(w, h) {
 }
 
 /* ---------------- Main loop ---------------- */
+// Scoped: the model looks only at the zoomed centre, so far-away people are big enough to find.
+// Landmarks are mapped back to full-frame coordinates, so everything else stays the same.
+// A near person doesn't fit in the crop (only part of the body), so the crop is used only
+// while the people seen are small; with nobody seen it alternates crop / full frame.
+function detect(now, w, h) {
+    const z = S.zoom;
+    let crop = false;
+    if (z > 1) {
+        const m = Math.min(w, h);
+        const big = S.targets.reduce((a, t) => (t.visible ? Math.max(a, t.s / m) : a), 0);
+        crop = big ? big < FAR_SIZE : (S.cropFlip = !S.cropFlip);
+    }
+    if (!crop) return S.model.detectForVideo(S.src, now).landmarks || [];
+    // Square crop: the model squeezes its input into a square, so a wide crop would waste it
+    const cw = Math.round(Math.min(w, h) / z);
+    const ch = cw;
+    const x0 = (w - cw) / 2;
+    const y0 = (h - ch) / 2;
+    if (cropCanvas.width !== cw || cropCanvas.height !== ch) { cropCanvas.width = cw; cropCanvas.height = ch; }
+    cropCtx.drawImage(S.src, x0, y0, cw, ch, 0, 0, cw, ch);
+    const lms = S.model.detectForVideo(cropCanvas, now).landmarks || [];
+    return lms.map((lm) => lm.map((p) => ({ x: (x0 + p.x * cw) / w, y: (y0 + p.y * ch) / h, z: p.z, visibility: p.visibility })));
+}
+
 function frame() {
     if (!S.running) return;
     requestAnimationFrame(frame);
@@ -363,8 +406,7 @@ function frame() {
         if (fresh) {
             S.lastFrame = isVideo ? video.currentTime : now;
             try {
-                const r = S.model.detectForVideo(S.src, now);
-                S.poses = r.landmarks || [];
+                S.poses = detect(now, w, h);
                 S.posesAt = now;
                 track(now, w, h);
                 if (S.mode === "online") identify(w, h);
@@ -374,7 +416,8 @@ function frame() {
         }
     }
 
-    S.aim = w && now - S.posesAt < FRESH_MS ? Hit.pick(S.poses, w / 2, h / 2, w, h) : null;
+    if (S.trigger && S.weapon.auto) fire();
+    S.aim = w && now - S.posesAt < FRESH_MS ? aimFor(S.weapon, w, h, false) : null;
     const t = S.aim && S.links[S.aim.index];
     let red = false;
     if (t) {
@@ -384,6 +427,7 @@ function frame() {
         } else red = !t.deadUntil;
     }
     $("crosshair").classList.toggle("on", red);
+    $("scope").classList.toggle("hot", red);
     if (S.mode === "online") onlineFrame(now);
     draw(now, w, h);
 }
@@ -396,30 +440,109 @@ function canShoot() {
     return O.st === "play" && !!me && !me.deadUntil;
 }
 
+/*  Where does this weapon's shot land? -> { index, part, scale } or null
+    - shotgun: 9 pellets (centre + ring); the person hit by most pellets,
+      at the best part any pellet found
+    - sniper without scope: a random point in hipSpread (only when shooting)  */
+function aimFor(W, w, h, shooting) {
+    const m = Math.min(w, h);
+    if (W.spread) {
+        const r = W.spread * m;
+        const per = new Map();
+        for (let i = -1; i < 8; i++) {
+            const a = (i * Math.PI) / 4;
+            const dx = i < 0 ? 0 : Math.cos(a) * r;
+            const dy = i < 0 ? 0 : Math.sin(a) * r;
+            const p = Hit.pick(S.poses, w / 2 + dx, h / 2 + dy, w, h);
+            if (!p) continue;
+            const best = per.get(p.index);
+            if (!best) per.set(p.index, { ...p, n: 1 });
+            else {
+                best.n++;
+                if (RANK[p.part] > RANK[best.part]) best.part = p.part;
+            }
+        }
+        let out = null;
+        for (const x of per.values()) if (!out || x.n > out.n || (x.n === out.n && x.scale > out.scale)) out = x;
+        return out;
+    }
+    if (W.hipSpread && !S.scoped && shooting) {
+        const a = Math.random() * Math.PI * 2;
+        const d = Math.sqrt(Math.random()) * W.hipSpread * m;
+        return Hit.pick(S.poses, w / 2 + Math.cos(a) * d, h / 2 + Math.sin(a) * d, w, h);
+    }
+    return Hit.pick(S.poses, w / 2, h / 2, w, h);
+}
+const RANK = { head: 3, body: 2, limb: 1 };
+
 function fire() {
-    if (!canShoot()) return;
+    if (!canShoot() || S.switching) return;
+    const W = S.weapon;
     const now = performance.now();
-    if (now - S.lastShot < WEAPON.fireDelay) return;
+    if (now < S.readyAt) return;                   // the last weapon fired is still cycling
     if (S.ammo <= 0) { Sound.empty(); reload(); return; }
 
-    S.lastShot = now;
+    S.readyAt = now + W.fireDelay;
     S.ammo--;
     S.stats.shots++;
-    Sound.shot();
-    buzz(25);
+    const heavy = W.id === "shotgun" || W.id === "sniper";
+    Sound.shot(W.id);
+    buzz(heavy ? 70 : W.auto ? 15 : 25);
+    gunwrap.classList.toggle("heavy", heavy);
     replay(gunwrap, "recoil");
     replay($("muzzle"), "on");
     replay($("crosshair"), "fire", 120);
 
-    const aim = S.aim && now - S.posesAt < FRESH_MS ? S.aim : null;
+    const [w, h] = srcSize();
+    const aim = w && now - S.posesAt < FRESH_MS ? aimFor(W, w, h, true) : null;
     const target = aim ? S.links[aim.index] : null;
     if (target) {
-        if (S.mode === "online") onlineShot(target, aim.part, now);
-        else if (!target.deadUntil) trainingHit(target, aim.part, now);
+        let mult = 1;
+        let inRange = true;
+        if (W.range) {
+            const size = aim.scale / Math.min(w, h);      // how big the person is = how close
+            if (size < W.range) inRange = false;
+            else if (size < W.full) mult = 0.5;
+        }
+        if (!inRange) floatText("TOO FAR", now);
+        else if (S.mode === "online") onlineShot(target, aim.part, mult, now);
+        else if (!target.deadUntil) trainingHit(target, aim.part, mult, now);
     }
 
     hud();
     if (S.ammo === 0) setTimeout(reload, 300);
+}
+
+function switchWeapon(id) {
+    const W = WEAPONS[id];
+    if (!W || !S.running || W === S.weapon) return;
+    S.mags[S.weapon.id] = S.ammo;
+    S.reloadToken++;                     // cancels a reload in progress
+    S.reloading = false;
+    gunwrap.classList.remove("reloading");
+    setScope(false);
+    S.weapon = W;
+    S.ammo = S.mags[W.id] ?? W.mag;
+    S.switching = true;
+    const token = ++S.switchToken;
+    gunwrap.classList.add("switching");
+    Sound.swap();
+    renderWeapons();
+    hud();
+    setTimeout(() => { if (token === S.switchToken) { setGun(W.id); gunwrap.classList.remove("switching"); } }, SWITCH_MS / 2);
+    setTimeout(() => { if (token === S.switchToken) { S.switching = false; hud(); } }, SWITCH_MS);
+}
+
+function setScope(on) {
+    on = !!on && !!S.weapon.zoom && S.running && !S.reloading;
+    if (on === S.scoped) return;
+    S.scoped = on;
+    S.zoom = on ? S.weapon.zoom : 1;
+    document.body.classList.toggle("scoped", on);
+    $("scope").hidden = !on;
+    $("stage").style.setProperty("--zoom", S.zoom);
+    $("scopeBtn").classList.toggle("on", on);
+    Sound.scope();
 }
 
 function floatText(text, now, head = false) {
@@ -438,9 +561,9 @@ function hitFx(part, dmg, killed, now) {
     floatText(head ? `${dmg} HEADSHOT` : String(dmg), now, head);
 }
 
-function trainingHit(t, part, now) {
+function trainingHit(t, part, mult, now) {
     const head = part === "head";
-    const dmg = DMG[part];
+    const dmg = damage(S.weapon.id, part, mult);
     t.hp = Math.max(0, t.hp - dmg);
     S.stats.hits++;
     S.stats.score += 10;
@@ -453,13 +576,13 @@ function trainingHit(t, part, now) {
         S.stats.score += 100 + (head ? 50 : 0);
         Sound.kill();
         setTimeout(() => buzz([60, 40, 140]), 60);
-        feed(`ELIMINATED ${label(t)}${head ? " · HEADSHOT" : ""}`);
+        feed(`ELIMINATED ${label(t)} · ${S.weapon.name}${head ? " · HEADSHOT" : ""}`);
         snapPhoto(label(t), head);
     }
 }
 
 // Online: show the hit straight away, the host confirms damage and kills
-function onlineShot(t, part, now) {
+function onlineShot(t, part, mult, now) {
     if (t.who < 0) {
         // Not recognised: could be a bystander, so the shot doesn't count
         Sound.unknown();
@@ -475,22 +598,26 @@ function onlineShot(t, part, now) {
     }
     S.stats.hits++;
     if (part === "head") S.stats.heads++;
-    hitFx(part, DMG[part], false, now);
-    net.sendHit(t.who, part);
+    hitFx(part, damage(S.weapon.id, part, mult), false, now);
+    net.sendHit(t.who, part, S.weapon.id, mult);
 }
 
 function reload() {
-    if (!S.running || S.reloading || S.ammo === WEAPON.mag) return;
+    const W = S.weapon;
+    if (!S.running || S.reloading || S.switching || S.ammo === W.mag) return;
+    setScope(false);
     S.reloading = true;
-    Sound.reload();
+    const token = ++S.reloadToken;
+    Sound.reload(W.reloadMs);
     gunwrap.classList.add("reloading");
     hud();
     setTimeout(() => {
-        S.ammo = WEAPON.mag;
+        if (token !== S.reloadToken) return;     // weapon was switched meanwhile
+        S.ammo = W.mag;
         S.reloading = false;
         gunwrap.classList.remove("reloading");
         hud();
-    }, WEAPON.reloadMs);
+    }, W.reloadMs);
 }
 
 // Restart a CSS animation class
@@ -533,7 +660,8 @@ function onEvent(ev) {
     } else if (ev.k === "kill") {
         const head = ev.part === "head";
         const mine = ev.by === O.you;
-        feed(`${by} ➜ ${to}${head ? " · HEADSHOT" : ""}`, mine ? "" : "bad");
+        const wn = WEAPONS[ev.w] ? ` · ${WEAPONS[ev.w].name}` : "";
+        feed(`${by} ➜ ${to}${wn}${head ? " · HEADSHOT" : ""}`, mine ? "" : "bad");
         if (mine) {
             S.stats.kills++;
             const marker = $("hitmarker");
@@ -549,7 +677,8 @@ function onEvent(ev) {
         }
     } else if (ev.k === "respawn" && ev.who === O.you) {
         feed("RESPAWNED · SHIELD 1.5s", "info");
-        S.ammo = WEAPON.mag;
+        S.mags = {};
+        S.ammo = S.weapon.mag;
         hud();
     } else if (ev.k === "left") {
         feed(`${nameOf(ev.who)} LEFT`, "info");
@@ -641,7 +770,7 @@ function resize() {
 
 // Source pixels -> screen pixels (matches object-fit: cover, centred)
 function viewOf(w, h) {
-    const k = Math.max(innerWidth / w, innerHeight / h);
+    const k = Math.max(innerWidth / w, innerHeight / h) * S.zoom;   // scope zoom is centred too
     return { k, ox: (innerWidth - w * k) / 2, oy: (innerHeight - h * k) / 2 };
 }
 const toScreen = (v, x, y) => ({ x: v.ox + x * v.k, y: v.oy + y * v.k });
@@ -668,6 +797,19 @@ function draw(now, w, h) {
         } else {
             drawTag(p.x, p.y, label(t), t.hp, t.deadUntil, false, now);
         }
+    }
+
+    // Shotgun spread / unscoped sniper inaccuracy
+    const W = S.weapon;
+    const spread = W.spread || (W.hipSpread && !S.scoped ? W.hipSpread : 0);
+    if (spread) {
+        ctx.beginPath();
+        ctx.arc(innerWidth / 2, innerHeight / 2, spread * Math.min(w, h) * v.k, 0, Math.PI * 2);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(255,255,255,0.45)";
+        ctx.setLineDash(W.hipSpread ? [5, 6] : []);
+        ctx.stroke();
+        ctx.setLineDash([]);
     }
 
     S.floats = S.floats.filter((f) => now - f.born < 800);
@@ -758,6 +900,8 @@ function snapPhoto(victim, head) {
     const aspect = W / H;
     let cw = w, ch = h;
     if (w / h > aspect) cw = h * aspect; else ch = w / aspect;
+    cw /= S.zoom;
+    ch /= S.zoom;
     try {
         g.drawImage(S.src, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, W, H);
     } catch { return; }
@@ -784,7 +928,7 @@ function snapPhoto(victim, head) {
     g.font = "700 22px system-ui, sans-serif";
     g.fillText(`${String(victim).toUpperCase()}${head ? " · HEADSHOT" : ""}`, 28, H - 46);
     g.globalAlpha = 0.8;
-    g.fillText(`by ${S.name} · ${time} · STRIKE ZONE AR`, 28, H - 18);
+    g.fillText(`by ${S.name} · ${S.weapon.name} · ${time} · STRIKE ZONE AR`, 28, H - 18);
     g.globalAlpha = 1;
 
     let url;
@@ -816,12 +960,64 @@ function openGallery() {
     $("gallery").hidden = false;
 }
 
+/* ---------------- Gun pictures (seen from behind) ---------------- */
+const GUN_DEFS = `<defs><linearGradient id="slide" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#3b414a" /><stop offset="1" stop-color="#1d2127" /></linearGradient></defs>`;
+const GUN_SVG = {
+    pistol: $("gun").innerHTML,
+    smg: `${GUN_DEFS}
+        <rect x="84" y="8" width="32" height="44" rx="5" fill="#15181d" />
+        <circle cx="100" cy="20" r="7" fill="#060708" />
+        <polygon points="66,48 134,48 146,140 54,140" fill="url(#slide)" />
+        <rect x="92" y="34" width="16" height="14" rx="2" fill="#15181d" />
+        <circle cx="100" cy="40" r="2.4" fill="#ffd23f" />
+        <rect x="72" y="58" width="56" height="6" rx="2" fill="#4a515c" />
+        <rect x="140" y="78" width="22" height="64" rx="4" fill="#2a2f36" transform="rotate(14 151 110)" />
+        <polygon points="56,138 144,138 158,240 42,240" fill="#16191e" />
+        <path d="M64 160 H136 M62 180 H138 M60 200 H140" stroke="#262b33" stroke-width="4" />`,
+    shotgun: `${GUN_DEFS}
+        <rect x="78" y="2" width="44" height="74" rx="8" fill="#1a1d22" />
+        <circle cx="100" cy="18" r="12" fill="#060708" />
+        <circle cx="100" cy="46" r="9" fill="#0c0e11" />
+        <rect x="70" y="68" width="60" height="36" rx="7" fill="#6b4a35" />
+        <path d="M76 78 H124 M76 86 H124 M76 94 H124" stroke="#4f3526" stroke-width="3" />
+        <polygon points="58,100 142,100 154,172 46,172" fill="url(#slide)" />
+        <circle cx="100" cy="106" r="3.2" fill="#ffd23f" />
+        <polygon points="46,170 154,170 168,240 32,240" fill="#5a3d2b" />`,
+    sniper: `${GUN_DEFS}
+        <rect x="94" y="0" width="12" height="86" rx="3" fill="#15181d" />
+        <polygon points="68,84 132,84 142,152 58,152" fill="url(#slide)" />
+        <circle cx="100" cy="112" r="30" fill="#0d0f12" stroke="#2a2f36" stroke-width="6" />
+        <circle cx="100" cy="112" r="17" fill="#1f4a6b" opacity="0.85" />
+        <circle cx="93" cy="105" r="5" fill="#9fd3ff" opacity="0.5" />
+        <polygon points="54,150 146,150 162,240 38,240" fill="#3a4a2f" />
+        <path d="M60 176 H140 M58 196 H142" stroke="#2e3b25" stroke-width="4" />`,
+};
+function setGun(id) { $("gun").innerHTML = GUN_SVG[id] || GUN_SVG.pistol; }
+
+function renderWeapons() {
+    const box = $("weapons");
+    if (!box.children.length) {
+        for (const W of WEAPON_LIST) {
+            const b = document.createElement("button");
+            b.dataset.w = W.id;
+            b.textContent = W.short;
+            b.title = `${W.name} (${W.key})`;
+            b.addEventListener("click", () => switchWeapon(W.id));
+            box.append(b);
+        }
+    }
+    for (const b of box.children) b.classList.toggle("on", b.dataset.w === S.weapon.id);
+}
+
 /* ---------------- HUD ---------------- */
 function hud() {
     $("ammo").textContent = S.ammo;
     $("ammo").parentElement.classList.toggle("low", S.ammo <= 3);
-    $("reloadBtn").textContent = S.reloading ? "RELOADING…" : "RELOAD";
-    $("reloadBtn").classList.toggle("busy", S.reloading);
+    $("reloadBtn").textContent = S.switching ? "SWITCHING…" : S.reloading ? "RELOADING…" : "RELOAD";
+    $("reloadBtn").classList.toggle("busy", S.reloading || S.switching);
+    $("wname").textContent = S.weapon.name;
+    $("mag").textContent = S.weapon.mag;
+    $("scopeBtn").hidden = !S.weapon.zoom;
 
     if (S.mode === "online") {
         const me = meP() || { hp: MAX_HP, k: 0 };
@@ -888,10 +1084,15 @@ function readName() {
 async function enterStage(mode) {
     S.mode = mode;
     Object.assign(S, {
-        running: true, targets: [], links: [], poses: [], nextId: 1, ammo: WEAPON.mag, aim: null,
+        running: true, targets: [], links: [], poses: [], nextId: 1, aim: null,
+        weapon: WEAPONS.pistol, mags: {}, ammo: WEAPONS.pistol.mag, switching: false, trigger: false,
         reloading: false, floats: [], stats: { shots: 0, hits: 0, heads: 0, kills: 0, score: 0 },
     });
-    gunwrap.classList.remove("reloading");
+    S.reloadToken++;
+    S.switchToken++;
+    gunwrap.classList.remove("reloading", "switching");
+    setGun("pistol");
+    renderWeapons();
     const online = mode === "online";
     document.body.classList.add("playing");
     document.body.classList.toggle("online", online);
@@ -902,8 +1103,6 @@ async function enterStage(mode) {
     $("death").hidden = true;
     showCountdown("");
     $("pname").textContent = S.name.toUpperCase();
-    $("wname").textContent = WEAPON.name;
-    $("mag").textContent = WEAPON.mag;
     resize();
     hud();
     try { S.wake = await navigator.wakeLock?.request("screen"); } catch { /* optional */ }
@@ -917,6 +1116,8 @@ async function enterStage(mode) {
 }
 
 function leaveStage() {
+    setScope(false);
+    S.trigger = false;
     S.running = false;
     S.wake?.release?.();
     S.wake = null;
@@ -1247,9 +1448,15 @@ $("resLeave").addEventListener("click", () => { net.leave(); backToMenu(); });
 $("stage").addEventListener("pointerdown", (e) => {
     if (e.target.closest("button, a, input, label, .overlay")) return;
     e.preventDefault();
+    S.trigger = true;
     fire();
 });
-$("fireBtn").addEventListener("pointerdown", (e) => { e.preventDefault(); fire(); });
+$("fireBtn").addEventListener("pointerdown", (e) => { e.preventDefault(); S.trigger = true; fire(); });
+const release = () => { S.trigger = false; };
+window.addEventListener("pointerup", release);
+window.addEventListener("pointercancel", release);
+window.addEventListener("blur", release);
+$("scopeBtn").addEventListener("click", () => setScope(!S.scoped));
 $("reloadBtn").addEventListener("click", reload);
 $("skelBtn").addEventListener("click", () => {
     S.skeleton = !S.skeleton;
@@ -1267,8 +1474,11 @@ window.addEventListener("keydown", (e) => {
     // Many Bluetooth selfie remotes send Enter or a volume key
     if (["Space", "Enter", "NumpadEnter"].includes(e.code) || ["AudioVolumeUp", "VolumeUp"].includes(e.key)) {
         e.preventDefault();
+        S.trigger = true;
         fire();
-    } else if (e.code === "KeyR") reload();
+    } else if (/^Digit[1-4]$/.test(e.code)) switchWeapon(WEAPON_LIST[Number(e.code.slice(5)) - 1].id);
+    else if (e.code === "KeyZ") setScope(!S.scoped);
+    else if (e.code === "KeyR") reload();
     else if (e.code === "KeyK") $("skelBtn").click();
 });
 
@@ -1293,4 +1503,8 @@ if (fromLink.length === CODE_LEN) {
 if (testSrc) $("trainBtn").textContent = "TRAINING (TEST FILE)";
 
 // Exposed for debugging in the console
-window.SZ = { S, O, net, fire, reload, identify };
+window.addEventListener("keyup", (e) => {
+    if (["Space", "Enter", "NumpadEnter"].includes(e.code)) S.trigger = false;
+});
+
+window.SZ = { S, O, net, fire, reload, identify, switchWeapon, setScope };

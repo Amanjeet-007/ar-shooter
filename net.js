@@ -12,18 +12,18 @@
      get the same state snapshots and events.
    - Times are sent as "ms remaining", so phone clocks don't matter.
    ========================================================= */
+import { WEAPONS, damage } from "./weapons.js?v=4";
+
 const PEER_SRC = "https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js";
 const PREFIX = "strikezone-v1-";
 const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";   // no 0/O, 1/I/L
 export const CODE_LEN = 5;
 export const MAX_PLAYERS = 6;
 
-export const DMG = { head: 100, body: 25, limb: 15 };
 export const MAX_HP = 100;
 const RESPAWN_MS = 5000;
 const SHIELD_MS = 1500;          // no damage right after (re)spawn
 const COUNTDOWN_MS = 3000;
-const MIN_HIT_GAP = 150;         // host ignores hits faster than this (cheat / double send)
 
 export const cleanCode = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, CODE_LEN);
 const cleanName = (s, i) => String(s || "").trim().slice(0, 16) || `Player ${i + 1}`;
@@ -159,7 +159,7 @@ export function makeNet(h) {
                 roster[i].look = cleanLook(m.look);
                 sendRoom();
             } else if (m.t === "hit" && M && c.slot != null) {
-                applyHit(c.slot, m.to | 0, m.part);
+                applyHit(c.slot, m.to | 0, m.part, m.w, m.m);
             }
         });
         const drop = () => dropGuest(c);
@@ -247,24 +247,26 @@ export function makeNet(h) {
         if (changed) broadcast();
     }
 
-    function applyHit(by, to, part) {
-        if (!M || M.st !== "play" || !(part in DMG) || by === to) return;
+    function applyHit(by, to, part, weapon, mult) {
+        const W = WEAPONS[weapon] || WEAPONS.pistol;
+        if (!M || M.st !== "play" || !W.dmg[part] || by === to) return;
         const now = performance.now();
         const shooter = M.p[by];
         const target = M.p[to];
         if (!shooter || !target || shooter.gone || target.gone || shooter.deadUntil || target.deadUntil) return;
-        if (now - shooter.lastHit < MIN_HIT_GAP) return;
+        // No hits faster than the weapon can fire (fake or doubled messages)
+        if (now - shooter.lastHit < W.fireDelay * 0.6) return;
         shooter.lastHit = now;
         if (target.shieldUntil > now) { emit({ k: "shield", by, to }); return; }
 
-        const dmg = DMG[part];
+        const dmg = damage(W.id, part, mult);
         target.hp = Math.max(0, target.hp - dmg);
-        emit({ k: "hit", by, to, part, dmg });
+        emit({ k: "hit", by, to, part, dmg, w: W.id });
         if (target.hp === 0) {
             target.deadUntil = now + RESPAWN_MS;
             target.d++;
             shooter.k++;
-            emit({ k: "kill", by, to, part });
+            emit({ k: "kill", by, to, part, w: W.id });
             if (shooter.k >= M.goal) {
                 M.st = "over";
                 M.winner = by;
@@ -358,9 +360,9 @@ export function makeNet(h) {
     }
 
     /* ---------------- Both ---------------- */
-    function sendHit(to, part) {
-        if (role === "host") applyHit(0, to, part);
-        else if (role === "guest") send(hostConn, { t: "hit", to, part });
+    function sendHit(to, part, weapon, mult) {
+        if (role === "host") applyHit(0, to, part, weapon, mult);
+        else if (role === "guest") send(hostConn, { t: "hit", to, part, w: weapon, m: mult });
     }
 
     return {

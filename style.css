@@ -564,3 +564,70 @@ body.online #who, body.online #trainStats { display: none; }
 #scanCam { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
 #scanCount { position: absolute; inset: 0; display: grid; place-items: center; font-size: 72px; font-weight: 900; text-shadow: 0 4px 20px rgba(0, 0, 0, 0.8); }
 .scanview::after { content: ""; position: absolute; left: 22%; right: 22%; top: 38%; bottom: 14%; border: 2px dashed rgba(255, 255, 255, 0.6); border-radius: 12px; }
+
+/* ---------- v0.4: weapons and sniper scope ---------- */
+#bottom .right { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
+#weapons { display: grid; grid-template-columns: repeat(2, 46px); gap: 6px; pointer-events: auto; }
+#weapons button {
+    height: 34px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--glass);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    opacity: 0.75;
+}
+#weapons button.on { opacity: 1; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; color: #fff; }
+.triggers { display: flex; align-items: center; gap: 10px; }
+#scopeBtn {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.7);
+    background: var(--glass);
+    font-size: 24px;
+}
+#scopeBtn[hidden] { display: none; }
+#scopeBtn.on { background: rgba(125, 211, 252, 0.35); border-color: #7dd3fc; }
+
+#cam, #still { transition: transform 0.18s ease-out; transform: scale(var(--zoom, 1)); transform-origin: 50% 50%; }
+
+#scope {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: radial-gradient(circle at 50% 50%, transparent 0, transparent min(42vw, 42vh), rgba(0, 0, 0, 0.92) calc(min(42vw, 42vh) + 2px));
+}
+#scope[hidden] { display: none; }
+#scope i { position: absolute; background: rgba(0, 0, 0, 0.85); }
+#scope i:nth-child(1) { left: 50%; top: calc(50% - min(42vw, 42vh)); width: 2px; height: calc(2 * min(42vw, 42vh)); transform: translateX(-1px); }
+#scope i:nth-child(2) { top: 50%; left: calc(50% - min(42vw, 42vh)); height: 2px; width: calc(2 * min(42vw, 42vh)); transform: translateY(-1px); }
+#scope b {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 8px;
+    height: 8px;
+    margin: -4px 0 0 -4px;
+    border-radius: 50%;
+    background: #ff3b3b;
+    box-shadow: 0 0 6px #ff3b3b;
+}
+body.scoped #crosshair, body.scoped #gunwrap { opacity: 0; }
+body.scoped #scope b { transition: transform 0.1s; }
+body.scoped #scope.hot b { transform: scale(1.6); }
+
+#gunwrap.recoil.heavy #gun { animation: recoilHeavy 0.3s ease-out; }
+@keyframes recoilHeavy {
+    0% { transform: none; }
+    25% { transform: translateY(-14%) scale(1.07) rotate(-4deg); }
+    100% { transform: none; }
+}
+#gunwrap.switching { transform: translateX(-50%) translateY(70%); }
+
+@media (max-height: 420px) {
+    #weapons { grid-template-columns: repeat(4, 42px); }
+    #weapons button { height: 30px; }
+    #scopeBtn { width: 50px; height: 50px; font-size: 20px; }
+}
